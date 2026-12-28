@@ -522,6 +522,14 @@
       if (typeof msg === 'string') {
         try { msg = JSON.parse(msg); } catch (e) { return; }
       }
+      if (msg?.setupSave) {
+        saveForSetup(msg.setupSave);
+        return;
+      }
+      if (msg?.updatePhase === 'install' && updateBusy) {
+        const p = $('#update-progress'); if (p) { p.dataset.install='1'; p.textContent='正在安装，请确认 Windows 授权。完成后将自动重启。'; }
+        return;
+      }
       if (!msg || !msg.id) return;
       const p = pending.get(msg.id) || pending.get(Number(msg.id)) || pending.get(String(msg.id));
       if (!p) return;
@@ -995,6 +1003,26 @@
     }
     PROJ.ready = true;
     return PROJ.list;
+  }
+
+  async function saveForSetup(token) {
+    let result = 'failed';
+    try {
+      if (!S.initialized || !PROJ.id || Store.backend !== 'host' || updateBusy || activeDrag || $('.modal-backdrop'))
+        throw Error('请先完成当前操作或关闭弹窗，再重试安装');
+      document.activeElement?.blur();
+      commitNow();
+      clearTimeout(saveTimer); saveTimer = null;
+      const id = PROJ.id, before = snapshot();
+      await Store.write(id, S.doc);
+      await rememberProject();
+      if (id !== PROJ.id || before !== snapshot()) throw Error('项目内容已改变，请重试安装');
+      result = 'saved';
+      if (el.statSave) el.statSave.textContent = '已保存 ' + timeNow();
+    } catch (e) {
+      if (el.statSave) el.statSave.textContent = '安装已暂停：' + e.message;
+    }
+    window.chrome.webview.postMessage(JSON.stringify({cmd:'setupSaved',args:{token,result}}));
   }
 
   async function flushSave(quiet) {
@@ -2230,52 +2258,116 @@
     return h;
   }
 
-  const APP_VERSION = '1.2.48';
+  const APP_VERSION = '1.2.50';
   const RELEASE_REPO = '1485666132/branch-studio';
-  let checkingRelease, newerTag = '';
+  const RELEASE_URL = 'https://github.com/' + RELEASE_REPO + '/releases/';
+  const pendingKey = 'bs.pendingUpdate';
+  let checkingRelease, release = null, updateBusy = false, updateError = '', updateStatusText = '';
+  function releaseLink(tag) {
+    return '<a class="btn" style="color:#78caff" href="' + RELEASE_URL + (tag ? 'tag/' + tag : 'latest') + '" target="_blank" rel="noopener noreferrer">打开发布页</a>';
+  }
+  function updateControls() {
+    const quick = $('#quick-update');
+    if (!quick) return;
+    quick.style.display = release || updateError ? '' : 'none';
+    quick.disabled = !!checkingRelease || updateBusy;
+    quick.textContent = updateError ? '检查失败 · 重试' : Store.backend === 'host' ? '更新' : '下载更新';
+    quick.title = updateError || (release ? '更新至 ' + release.tag : '');
+    const fallback = $('#update-fallback');
+    fallback.innerHTML = updateError ? releaseLink('') : '';
+    fallback.style.display = updateError ? '' : 'none';
+    for (const box of $$('.update-controls')) {
+      box.innerHTML = '<button class="btn" id="check-update">' + (updateError ? '重试' : '检查更新') + '</button><span role="status">' + esc(checkingRelease ? '正在检查…' : updateError || updateStatusText) + '</span>' +
+        (release ? '<button class="btn" data-upgrade>' + quick.textContent + '</button>' : '') + (release || updateError ? releaseLink(release?.tag) : '');
+      const check = box.querySelector('#check-update'); check.disabled = !!checkingRelease || updateBusy; check.onclick = latestRelease;
+      if (release) box.querySelector('[data-upgrade]').onclick = beginUpdate;
+    }
+  }
   function latestRelease() {
     if (checkingRelease) return checkingRelease;
+    if (updateBusy) return;
+    release = null; updateError = '';
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 10000);
+    const timer = setTimeout(() => controller.abort(), 12000);
     checkingRelease = fetch('https://api.github.com/repos/' + RELEASE_REPO + '/releases/latest', {
       signal: controller.signal, credentials: 'omit', referrerPolicy: 'no-referrer', cache: 'no-store'
     }).then(async response => {
-      if (response.status === 404) return '暂未找到公开正式版';
       if (!response.ok) throw Error('HTTP ' + response.status);
-      const release = await response.json();
-      const tag = release.tag_name;
-      if (release.draft || release.prerelease || typeof tag !== 'string' || !/^v?\d{1,9}\.\d{1,9}\.\d{1,9}$/.test(tag)) return '无法识别正式版本号';
+      const data = await response.json(), tag = data.tag_name;
+      if (data.draft || data.prerelease || typeof tag !== 'string' || !/^v?\d{1,5}\.\d{1,5}\.\d{1,5}$/.test(tag)) throw Error('无法识别正式版本号');
       const parts = tag.replace(/^v/, '').split('.').map(Number);
       const diff = APP_VERSION.split('.').map((v,i) => parts[i] - Number(v)).find(n => n !== 0);
-      newerTag = diff > 0 ? tag : '';
-      el.btnHelp.textContent = newerTag ? '使用说明 · 有新版' : '使用说明';
-      return newerTag ? '发现新版本 ' + tag : '当前已是最新版本';
-    }).catch(() => '检查失败，请检查网络或稍后重试').finally(() => {
-      clearTimeout(timer); checkingRelease = null;
+      if (diff > 0) {
+        const asset = (data.assets || []).find(a => a.name === 'BranchStudio-Setup-Auto.exe');
+        release = {tag, digest: asset?.digest || '', notes: String(data.body || '').trim().slice(0, 16000)};
+      }
+      updateStatusText = release ? '发现新版本 ' + tag : '当前已是最新版本';
+    }).catch(() => { updateError = '检查失败，请稍后重试'; }).finally(() => {
+      clearTimeout(timer); checkingRelease = null; updateControls();
     });
-    return checkingRelease;
+    updateControls(); return checkingRelease;
   }
-
+  function rememberUpdate(item) {
+    localStorage.setItem(pendingKey, JSON.stringify({version:item.tag.replace(/^v/, ''), notes:item.notes}));
+  }
+  function showCompletedUpdate() {
+    let item;
+    try {
+      item = JSON.parse(localStorage.getItem(pendingKey));
+      if (!item || item.version !== APP_VERSION) return;
+      localStorage.removeItem(pendingKey);
+    } catch (_) { return; }
+    openModal({title:'更新完成 · v' + APP_VERSION, body:'<h3>本次更新内容</h3><div style="white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.7">' + esc(String(item.notes || '发布者未填写更新说明。')) + '</div>',footer:releaseLink('v' + APP_VERSION) + '<div class="grow"></div><button class="btn" data-close>知道了</button>'});
+  }
+  async function beginUpdate() {
+    if (!release || checkingRelease || updateBusy) return;
+    const item = release, desktop = Store.backend === 'host';
+    updateBusy = true; updateControls();
+    const view = openModal({title:'更新至 ' + item.tag, body:'<p role="status" id="update-progress">正在保存项目…</p>',footer:'<div class="grow"></div>'});
+    const progress = view.modal.querySelector('#update-progress');
+    const footer = view.modal.querySelector('.modal-foot');
+    const close = view.modal.querySelector('[data-close]'); close.disabled = true;
+    const backdrop = view.modal.parentNode;
+    const lock = e => { if (updateBusy && e.target === backdrop) e.stopImmediatePropagation(); };
+    backdrop.addEventListener('click',lock,true);
+    let phase = '保存项目';
+    try {
+      if (desktop) {
+        if (!PROJ.id) throw Error('未找到当前项目');
+        await Store.write(PROJ.id,S.doc);
+        await rememberProject();
+      }
+      rememberUpdate(item);
+      phase = '下载或校验'; progress.textContent = '正在下载安装包并校验签名…';
+      if (desktop) {
+        if (!/^sha256:[0-9a-f]{64}$/.test(item.digest)) throw Error('发布页缺少桌面安装包或校验值');
+        await HOST.call('installRelease',{tag:item.tag,digest:item.digest},2147483647);
+        return;
+      }
+      const link = document.createElement('a');
+      link.href = RELEASE_URL + 'download/' + item.tag + '/BranchStudio-Web-Setup.exe';
+      link.textContent = '重试下载'; link.className = 'btn'; link.rel = 'noreferrer';
+      progress.textContent = '浏览器版请手动运行下载的安装包，安装后重新打开编辑器。若下载未开始，请重试或打开发布页。';
+      footer.innerHTML = releaseLink(item.tag) + '<button class="btn" data-close>关闭</button>';
+      footer.prepend(link); link.click();
+    } catch (error) {
+      if (progress.dataset.install) phase = '安装';
+      progress.textContent = phase + '失败：' + error.message;
+      footer.innerHTML = '<button class="btn" id="retry-update">重试</button>' + releaseLink(item.tag) + '<button class="btn" data-close>取消</button>';
+      footer.querySelector('#retry-update').onclick = async () => {
+        view.close(); await latestRelease();
+        if (release?.tag === item.tag) beginUpdate();
+        else if (!$('.update-controls')) openHelp();
+      };
+    } finally { updateBusy = false; close.disabled = false; updateControls(); }
+  }
   function openHelp() {
     const mountUpdate = modal => {
       const foot = modal.querySelector('.modal-foot');
-      foot.insertAdjacentHTML('afterbegin', '<span>v' + APP_VERSION + '</span><button class="btn" id="check-update">检查更新</button><span role="status"></span>');
-      const button = foot.querySelector('#check-update'), status = button.nextElementSibling;
-      function show(message) {
-        status.textContent = message;
-        if (!newerTag) return;
-        const link = document.createElement('a');
-        link.href = 'https://github.com/' + RELEASE_REPO + '/releases/tag/' + newerTag;
-        link.target = '_blank'; link.rel = 'noopener noreferrer'; link.style.color = '#65cffa';
-        link.textContent = ' 查看 GitHub 发布页'; status.appendChild(link);
-      }
-      if (newerTag) show('发现新版本 ' + newerTag);
-      button.onclick = async () => {
-        button.disabled = true; status.textContent = '正在检查…';
-        show(await latestRelease()); button.disabled = false;
-      };
+      foot.insertAdjacentHTML('afterbegin','<span>v' + APP_VERSION + '</span><div class="update-controls" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"></div>');
+      updateControls();
     };
-    openModal({title:'使用说明',onMount:mountUpdate,wide:true,body:'<div class="help-grid"><section><h4>画布操作</h4><ul><li>拖动画布空白处可平移，滚轮缩放。</li><li>拖节点右侧圆点到目标节点即可连线。</li><li>Ctrl 单击或 Ctrl 框选切换选择；Shift 框选追加。</li><li>双击空白处新建场景，双击节点编辑标题。</li><li>鼠标停在画布边缘可自动平移；Esc 取消当前操作。</li></ul></section><section><h4>快捷键</h4><ul class="keys"><li><span>搜索节点</span><kbd>Ctrl F</kbd></li><li><span>搜索结果切换</span><kbd>↑ / ↓</kbd></li><li><span>撤销 / 重做</span><kbd>Ctrl Z / Ctrl Shift Z</kbd></li><li><span>删除选中</span><kbd>Delete</kbd></li><li><span>复制节点</span><kbd>Ctrl D</kbd></li><li><span>全选</span><kbd>Ctrl A</kbd></li><li><span>适应画布</span><kbd>Ctrl 0</kbd></li><li><span>复制 / 粘贴</span><kbd>Ctrl C / Ctrl V</kbd></li></ul><p>按 Ctrl+F 在顶部搜索节点标题、正文、说话人、选项、条件和变量操作。输入后自动选中并居中显示第一个结果；按 ↑ / ↓ 切换时，每个命中节点都会移到画布中央。点 × 或按 Esc 关闭搜索，节点画布保持清晰。</p></section><section><h4>变量与预览</h4><ul><li>在右侧全局变量中添加整数或布尔变量，并设置初始值。</li><li>选项下方的紫色条件须全部满足。选中后执行右侧操作，进入结局时执行结局操作。通关后可带着当前变量开启下一周目。</li><li>条件节点可配置变量比较，预览按比较结果只开放对应出口。</li><li>每次重新开始预览都会重置到变量初始值。</li></ul></section><section><h4>整理与保存</h4><ul><li>选择整理方式后点「整理」，已固定的节点不会移动。</li><li>智能层级让每层整体居中，按上一层的节点顺序排列各组分支，组内按选项顺序排列。竖向布局从左到右，横向布局从上到下。</li><li>树形排序让每层子节点围绕上一级节点居中展开。横向按每列实际高度、竖向按每行实际宽度收拢短分支。旧项目点「整理」后应用。</li><li>直角折线会自动调整折点，尽量避开相邻分支。中点附近受阻时，会先在其他位置尝试两折连接，再考虑绕行。同一节点通往同一目标的选项仍可合流。</li><li>合并回线与节点至少相隔一格（24 px）。为减少交叉或重叠，回线可以离节点更远。</li><li>项目会自动保存；可用导入、导出 JSON 备份或迁移。</li><li>横向和竖向层间距最少 3 格（72 px），留空使用默认间距。点击「整理」应用。</li><li>每次启动时检查一次 GitHub 正式版，也可点击下方「检查更新」。发现新版后点击发布页链接手动下载，不上传剧本。</li><li>导出图支持 SVG 和高分辨率 PNG。</li></ul></section></div>',footer:'<div class="grow"></div><button class="btn" data-close>知道了</button>'});
+    openModal({title:'使用说明',onMount:mountUpdate,wide:true,body:'<div class="help-grid"><section><h4>画布操作</h4><ul><li>拖动画布空白处可平移，滚轮缩放。</li><li>拖节点右侧圆点到目标节点即可连线。</li><li>Ctrl 单击或 Ctrl 框选切换选择；Shift 框选追加。</li><li>双击空白处新建场景，双击节点编辑标题。</li><li>鼠标停在画布边缘可自动平移；Esc 取消当前操作。</li></ul></section><section><h4>快捷键</h4><ul class="keys"><li><span>搜索节点</span><kbd>Ctrl F</kbd></li><li><span>搜索结果切换</span><kbd>↑ / ↓</kbd></li><li><span>撤销 / 重做</span><kbd>Ctrl Z / Ctrl Shift Z</kbd></li><li><span>删除选中</span><kbd>Delete</kbd></li><li><span>复制节点</span><kbd>Ctrl D</kbd></li><li><span>全选</span><kbd>Ctrl A</kbd></li><li><span>适应画布</span><kbd>Ctrl 0</kbd></li><li><span>复制 / 粘贴</span><kbd>Ctrl C / Ctrl V</kbd></li></ul><p>按 Ctrl+F 在顶部搜索节点标题、正文、说话人、选项、条件和变量操作。输入后自动选中并居中显示第一个结果；按 ↑ / ↓ 切换时，每个命中节点都会移到画布中央。点 × 或按 Esc 关闭搜索，节点画布保持清晰。</p></section><section><h4>变量与预览</h4><ul><li>在右侧全局变量中添加整数或布尔变量，并设置初始值。</li><li>选项下方的紫色条件须全部满足。选中后执行右侧操作，进入结局时执行结局操作。通关后可带着当前变量开启下一周目。</li><li>条件节点可配置变量比较，预览按比较结果只开放对应出口。</li><li>每次重新开始预览都会重置到变量初始值。</li></ul></section><section><h4>整理与保存</h4><ul><li>选择整理方式后点「整理」，已固定的节点不会移动。</li><li>智能层级让每层整体居中，按上一层的节点顺序排列各组分支，组内按选项顺序排列。竖向布局从左到右，横向布局从上到下。</li><li>树形排序让每层子节点围绕上一级节点居中展开。横向按每列实际高度、竖向按每行实际宽度收拢短分支。旧项目点「整理」后应用。</li><li>直角折线会自动调整折点，尽量避开相邻分支。中点附近受阻时，会先在其他位置尝试两折连接，再考虑绕行。同一节点通往同一目标的选项仍可合流。</li><li>合并回线与节点至少相隔一格（24 px）。为减少交叉或重叠，回线可以离节点更远。</li><li>项目会自动保存；可用导入、导出 JSON 备份或迁移。</li><li>横向和竖向层间距最少 3 格（72 px），留空使用默认间距。点击「整理」应用。</li><li>每次启动时检查一次 GitHub 正式版，也可点击下方「检查更新」。独立版点击「更新」会保存项目、下载并校验安装包。确认 Windows 授权后自动安装、重启并显示更新说明。手动覆盖安装时，安装器会等待同一位置的编辑器保存并退出；若旧版不支持，请手动保存、退出后重试。浏览器版需手动运行安装包。检查或下载失败可重试或打开发布页。不上传剧本。</li><li>导出图支持 SVG 和高分辨率 PNG。</li></ul></section></div>',footer:'<div class="grow"></div><button class="btn" data-close>知道了</button>'});
   }
 
   /* ============================ 渲染 · 状态栏 ============================ */
@@ -4552,6 +4644,7 @@
   }
 
   function onKeyDown(e) {
+    if (updateBusy) { e.preventDefault(); return; }
     if ($('#image-export') && e.key !== 'Escape') return;
     if (activeDrag) {
       if (e.key === 'Escape') { e.preventDefault(); activeDrag.cancel(); }
@@ -4798,6 +4891,9 @@
       if (el.statSave) el.statSave.textContent = '已打开「' + (S.doc.title || '未命名剧本') + '」';
     });
     S.initialized = true;
+    el.btnHelp.insertAdjacentHTML('beforebegin','<button class="btn" id="quick-update" style="display:none"></button><span id="update-fallback" style="display:none"></span>');
+    $('#quick-update').onclick = () => updateError ? latestRelease() : beginUpdate();
+    showCompletedUpdate();
     latestRelease();
   }
 

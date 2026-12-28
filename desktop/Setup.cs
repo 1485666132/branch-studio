@@ -19,8 +19,8 @@ using Microsoft.Win32;
 [assembly: AssemblyCompany("XDL")]
 [assembly: AssemblyCopyright("Copyright © XDL 2026")]
 [assembly: AssemblyDescription("剧情分支编辑器安装程序")]
-[assembly: AssemblyVersion("1.2.48.0")]
-[assembly: AssemblyFileVersion("1.2.48.0")]
+[assembly: AssemblyVersion("1.2.50.0")]
+[assembly: AssemblyFileVersion("1.2.50.0")]
 
 namespace BranchStudio.Setup
 {
@@ -29,7 +29,7 @@ namespace BranchStudio.Setup
         internal const string AppName = "Branch Studio";
         internal const string AppCn = "剧情分支编辑器";
         internal const string AppTitle = AppCn + " · " + AppName;
-        internal const string Version = "1.2.48";
+        internal const string Version = "1.2.50";
         internal const string RegKey = @"Software\Branch Studio";
         internal const string UninstKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\BranchStudio";
 
@@ -58,6 +58,37 @@ namespace BranchStudio.Setup
         {
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
+#if SAFE && !WEB
+            if (args.Length == 2 && args[0] == "--update")
+            {
+                // Replace only the desktop binary. Do not change data, shortcuts or preferences.
+                try
+                {
+                    using (Process owner = Process.GetProcessById(int.Parse(args[1])))
+                    {
+                        string target = owner.MainModule.FileName;
+                        if (!string.Equals(Path.GetFileName(target), ExeName, StringComparison.OrdinalIgnoreCase)
+                            || FileVersionInfo.GetVersionInfo(target).ProductName != AppName
+                            || AssemblyName.GetAssemblyName(target).Version >= new System.Version(Version + ".0"))
+                            throw new InvalidOperationException("更新目标无效");
+                        var oldCert = System.Security.Cryptography.X509Certificates.X509Certificate.CreateFromSignedFile(target);
+                        var newCert = System.Security.Cryptography.X509Certificates.X509Certificate.CreateFromSignedFile(Application.ExecutablePath);
+                        if (oldCert.GetPublicKeyString() != newCert.GetPublicKeyString()) throw new InvalidDataException("发布者不匹配");
+                        Installer.ReplaceDesktop(target, Installer.ReadPayload(ExeName));
+                        if (string.Equals(Installer.RegistryValue("InstallDir"), Path.GetDirectoryName(target), StringComparison.OrdinalIgnoreCase))
+                        {
+                            try {
+                                Registry.SetValue(@"HKEY_CURRENT_USER\" + RegKey, "Version", Version);
+                                Registry.SetValue(@"HKEY_CURRENT_USER\" + UninstKey, "DisplayVersion", Version);
+                            } catch (Exception) { }
+                        }
+                    }
+                    Environment.ExitCode = 0;
+                }
+                catch (Exception ex) { Installer.LogError(ex); Environment.ExitCode = 1; }
+                return;
+            }
+#endif
 
             bool uninstall = false;
             bool silent = false;
@@ -410,6 +441,30 @@ namespace BranchStudio.Setup
         }
 
         /// <summary>覆盖写文件：先关掉正在跑的旧程序，再对付只读/占用/权限。</summary>
+        internal static void ReplaceDesktop(string target, byte[] bytes)
+        {
+            string stage = target + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            string backup = target + ".previous";
+            try {
+                using (FileStream f = new FileStream(stage, FileMode.CreateNew, FileAccess.Write, FileShare.None)) {
+                    f.Write(bytes, 0, bytes.Length); f.Flush(true);
+                }
+                if (AssemblyName.GetAssemblyName(stage).Version.ToString() != Program.Version + ".0")
+                    throw new InvalidDataException("安装包版本不匹配");
+                // A running Windows image can be renamed but cannot be overwritten in place.
+                if (File.Exists(backup)) {
+                    if (FileVersionInfo.GetVersionInfo(backup).ProductName != Program.AppName ||
+                        System.Security.Cryptography.X509Certificates.X509Certificate.CreateFromSignedFile(backup).GetPublicKeyString() !=
+                        System.Security.Cryptography.X509Certificates.X509Certificate.CreateFromSignedFile(target).GetPublicKeyString())
+                        throw new IOException("备份路径已被占用");
+                    File.Delete(backup);
+                }
+                File.Move(target, backup);
+                try { File.Move(stage, target); }
+                catch { File.Move(backup, target); throw; }
+            } finally { try { File.Delete(stage); } catch (Exception) {} }
+        }
+
         internal static void WriteFileSafe(string target, byte[] bytes)
         {
             string dir = Path.GetDirectoryName(target);
@@ -466,36 +521,53 @@ namespace BranchStudio.Setup
             catch (Exception) { }
         }
 
+        internal sealed class SetupPaused : Exception {
+            internal SetupPaused(string reason) : base(reason) { }
+        }
+        [System.Runtime.InteropServices.DllImport("user32.dll", CharSet=System.Runtime.InteropServices.CharSet.Unicode)]
+        private static extern int RegisterWindowMessage(string name);
+        [System.Runtime.InteropServices.DllImport("user32.dll", CharSet=System.Runtime.InteropServices.CharSet.Unicode)]
+        private static extern IntPtr SendMessageTimeout(IntPtr hwnd, int message, IntPtr command, IntPtr token, uint flags, uint timeout, out IntPtr result);
+        private static int Request(IntPtr hwnd, int message, int command, int token) {
+            IntPtr result;
+            return SendMessageTimeout(hwnd, message, (IntPtr)command, (IntPtr)token, 2, 2000, out result) == IntPtr.Zero ? -1 : (int)result;
+        }
         internal static void CloseRunningInstance(string dir)
         {
-            if (string.IsNullOrEmpty(Program.ExeName)) return;
-            try
-            {
-                string want = Path.Combine(dir, Program.ExeName);
-                string nome = Path.GetFileNameWithoutExtension(Program.ExeName);
-                foreach (Process p in Process.GetProcessesByName(nome))
-                {
-                    try
-                    {
-                        string path = null;
-                        try { path = p.MainModule.FileName; } catch (Exception) { }
-                        if (path != null && !string.Equals(Path.GetFullPath(path), Path.GetFullPath(want),
-                                StringComparison.OrdinalIgnoreCase)) continue;
-                        try { p.CloseMainWindow(); } catch (Exception) { }
-                        if (!p.WaitForExit(2500))
-                        {
-                            try { p.Kill(); p.WaitForExit(2000); } catch (Exception) { }
-                        }
-                    }
-                    catch (Exception) { }
+            string target = Path.GetFullPath(Path.Combine(dir, Program.ExeName));
+            int message = RegisterWindowMessage("BranchStudio.SaveBeforeSetup.v1");
+            foreach (Process p in Process.GetProcessesByName(Path.GetFileNameWithoutExtension(Program.ExeName)))
+            using (p) {
+                if (p.HasExited) continue;
+                string path;
+                try { path = p.MainModule.FileName; }
+                catch (Exception) {
+                    if (p.HasExited) continue;
+                    throw new SetupPaused("无法确认运行中编辑器的位置。请保存项目并关闭编辑器后重试。");
                 }
+                if (!string.Equals(Path.GetFullPath(path), target, StringComparison.OrdinalIgnoreCase)) continue;
+                IntPtr window = p.MainWindowHandle;
+                if (message == 0 || window == IntPtr.Zero) throw new SetupPaused("编辑器正在启动或没有可用窗口，请稍后重试。");
+                int token = new Random().Next(1, Int32.MaxValue);
+                bool confirmed = false;
+                try {
+                    if (Request(window,message,1,token) != 1)
+                        throw new SetupPaused("当前编辑器正忙或旧版不支持自动保存交接。请先保存项目并关闭编辑器，再点重试。");
+                    Stopwatch timer = Stopwatch.StartNew();
+                    while (timer.ElapsedMilliseconds < 24000) {
+                        System.Threading.Thread.Sleep(100);
+                        Application.DoEvents();
+                        int state = Request(window,message,2,token);
+                        if (state == 3) { confirmed = true; break; }
+                        if (state != 1) break;
+                    }
+                    if (!confirmed) throw new SetupPaused("未收到项目保存成功的确认。请关闭编辑器内的弹窗、检查保存状态后重试。程序文件未覆盖。");
+                    if (!p.WaitForExit(10000)) throw new SetupPaused("项目已保存，但编辑器尚未完全退出。请稍后重试。");
+                } finally { if (!confirmed && !p.HasExited) Request(window,message,3,token); }
             }
-            catch (Exception) { }
         }
 
-        /// <summary>权限不够时，拿管理员权限把同一套参数再跑一遍（不摆向导）。</summary>
-        // 进程刚被杀掉时，它的 exe 镜像锁要过一会儿才释放，
-        // 立刻写就会拿到 ERROR_ACCESS_DENIED。这里等它真的可写。
+        // Probe without writing even a single byte to the existing executable.
         internal static bool WaitWritable(string path, int timeoutMs)
         {
             Stopwatch sw = Stopwatch.StartNew();
@@ -506,7 +578,7 @@ namespace BranchStudio.Setup
                     if (File.Exists(path))
                     {
                         using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
-                        { fs.WriteByte(0); fs.Flush(); fs.SetLength(fs.Length); }
+                        { }
                     }
                     return true;
                 }
@@ -544,9 +616,12 @@ namespace BranchStudio.Setup
 #endif
             string dir = opt.InstallDir;
             Directory.CreateDirectory(dir);
-#if !SAFE
-            CloseRunningInstance(dir);
-#endif
+            if (!Program.WebEdition) {
+                Step(opt, "正在确认项目保存并等待编辑器退出…", 12, report);
+                CloseRunningInstance(dir);
+                if (!WaitWritable(Path.Combine(dir, Program.ExeName), 5000))
+                    throw new SetupPaused("程序仍被占用或没有写入权限。请确认编辑器已退出，再重试。");
+            }
 
             if (Program.WebEdition)
             {
@@ -561,12 +636,16 @@ namespace BranchStudio.Setup
             {
                 Step(opt, "复制 BranchStudio.exe…", 25, report);
                 byte[] exeBytes = ReadPayload(Program.ExeName);
-#if !SAFE
-                // 旧版本刚被关掉时镜像锁不会立刻释放，最多等 5 秒再写
-                WaitWritable(Path.Combine(dir, Program.ExeName), 5000);
-#endif
 #if SAFE
-                WriteFileSafe(Path.Combine(dir, Program.ExeName), exeBytes);
+                string destination = Path.Combine(dir, Program.ExeName);
+                string stage = destination + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                try {
+                    using (var output = new FileStream(stage,FileMode.CreateNew,FileAccess.Write,FileShare.None)) {
+                        output.Write(exeBytes,0,exeBytes.Length); output.Flush(true);
+                    }
+                    if (File.Exists(destination)) File.Replace(stage,destination,null);
+                    else File.Move(stage,destination);
+                } finally { try { File.Delete(stage); } catch (Exception) { } }
 #else
                 try
                 {
@@ -669,7 +748,7 @@ namespace BranchStudio.Setup
             if (opt.LaunchAfter)
             {
                 try { Process.Start(new ProcessStartInfo(target) { WorkingDirectory = dir, UseShellExecute = true }); }
-                catch (Exception) { }
+                catch (Exception ex) { Warn("请手动打开程序：" + ex.Message); }
             }
             Step(opt, "安装完成", 100, report);
         }
@@ -1030,6 +1109,7 @@ namespace BranchStudio.Setup
 
         private void PageOptions()
         {
+            btnNext.Text = "安装";
             pnlBody.Controls.Add(Line("安装选项", 24, 18, 560, true));
             chkDesktop = new CheckBox();
             chkDesktop.Text = "创建桌面快捷方式";
@@ -1049,7 +1129,7 @@ namespace BranchStudio.Setup
             chkLaunch.Checked = true;
             pnlBody.Controls.Add(chkLaunch);
 
-            pnlBody.Controls.Add(Wrap("另外会在「设置 → 应用」里登记一条，以后可以从那里卸载。", 28, 156, 540, 24));
+            pnlBody.Controls.Add(Wrap(Program.WebEdition ? "另外会在「设置 → 应用」里登记一条，以后可以从那里卸载。" : "点击「安装」后，若此位置的编辑器正在运行，将先保存项目并正常退出。旧版本可能需要手动保存并关闭。", 28, 156, 540, 60));
             lblStep.Text = StepText(2);
         }
 
@@ -1079,13 +1159,20 @@ namespace BranchStudio.Setup
 
             try
             {
-                Installer.Install(opt, delegate(string msg, int pct)
+                for (;;) {
+                try { Installer.Install(opt, delegate(string msg, int pct)
                 {
                     if (IsDisposed) return;
                     lblDoing.Text = msg;
                     if (pct >= 0 && pct <= 100) bar.Value = pct;
                     Application.DoEvents();
-                });
+                }); break; }
+                catch (Installer.SetupPaused pause) {
+                    if (MessageBox.Show(this,pause.Message,"安装已暂停",MessageBoxButtons.RetryCancel,MessageBoxIcon.Warning) == DialogResult.Retry) continue;
+                    page = 4; Close(); return;
+                }
+                }
+                if (!Program.WebEdition && opt.LaunchAfter && Installer.Warnings.Count == 0) { page = 4; Close(); return; }
                 ShowPage(4);
             }
             catch (Exception ex)

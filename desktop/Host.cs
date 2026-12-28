@@ -12,6 +12,10 @@ using System.Web.Script.Serialization;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Threading;
+using System.Threading.Tasks;
+using System.Net;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Windows.Forms;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
@@ -19,8 +23,8 @@ using Microsoft.Web.WebView2.WinForms;
 [assembly: AssemblyTitle("剧情分支编辑器 · Branch Studio")]
 [assembly: AssemblyProduct("Branch Studio")]
 [assembly: AssemblyCompany("XDL")]
-[assembly: AssemblyVersion("1.2.48.0")]
-[assembly: AssemblyFileVersion("1.2.48.0")]
+[assembly: AssemblyVersion("1.2.50.0")]
+[assembly: AssemblyFileVersion("1.2.50.0")]
 
 namespace BranchStudio
 {
@@ -36,6 +40,11 @@ namespace BranchStudio
             bool created;
             using (Mutex mutex = new Mutex(true, "BranchStudio-SingleInstance-9f3a", out created))
             {
+                if (!created && Array.IndexOf(args, "--after-update") >= 0)
+                {
+                    try { created = mutex.WaitOne(30000); }
+                    catch (AbandonedMutexException) { created = true; }
+                }
                 if (!created)
                 {
                     MessageBox.Show(
@@ -62,6 +71,7 @@ namespace BranchStudio
                         MessageBoxButtons.OK, MessageBoxIcon.Error);
                 }
                 GC.KeepAlive(mutex);
+                mutex.ReleaseMutex();
             }
         }
 
@@ -338,7 +348,7 @@ namespace BranchStudio
             Directory.CreateDirectory(dir);
             string path=Path.Combine(dir,id+".json"),tmp=path+".tmp";
             File.WriteAllText(tmp,text??"{}",new UTF8Encoding(false));
-            if(File.Exists(path)) File.Delete(path); File.Move(tmp,path);
+            if(File.Exists(path)) File.Replace(tmp,path,null); else File.Move(tmp,path);
             string marker=Path.Combine(dir,".branch-owner");
             if(!File.Exists(marker)) File.WriteAllText(marker,id,new UTF8Encoding(false));
             if(File.Exists(old) && !String.Equals(old,path,StringComparison.OrdinalIgnoreCase)) {
@@ -581,6 +591,63 @@ namespace BranchStudio
         }
     }
 
+    internal static class DesktopUpdate
+    {
+        const string Asset = "BranchStudio-Setup-Auto.exe";
+        const string Root = "https://github.com/1485666132/branch-studio/releases/download/";
+        internal static bool ValidTag(string tag) {
+            if (!System.Text.RegularExpressions.Regex.IsMatch(tag, @"\Av?[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}\z")) return false;
+            Version v;
+            return Version.TryParse(tag.TrimStart('v') + ".0", out v) && v > Assembly.GetExecutingAssembly().GetName().Version;
+        }
+        static byte[] Fetch(string url, int limit) {
+            HttpWebRequest request = (HttpWebRequest)WebRequest.Create(url);
+            request.UserAgent = "BranchStudio-Updater";
+            request.Timeout = 30000; request.ReadWriteTimeout = 20000;
+            using (WebResponse response = request.GetResponse())
+            using (Stream input = response.GetResponseStream())
+            using (MemoryStream data = new MemoryStream()) {
+                if (response.ResponseUri.Scheme != "https") throw new InvalidDataException("非安全下载地址");
+                byte[] chunk = new byte[65536]; int n;
+                while ((n = input.Read(chunk, 0, chunk.Length)) > 0) {
+                    if (data.Length + n > limit) throw new InvalidDataException("下载文件过大");
+                    data.Write(chunk, 0, n);
+                }
+                return data.ToArray();
+            }
+        }
+        internal static void Verify(byte[] bytes, byte[] signature, string current) {
+            using (var cert = new X509Certificate2(X509Certificate.CreateFromSignedFile(current)))
+            using (var rsa = cert.GetRSAPublicKey()) {
+                if (rsa == null || !rsa.VerifyData(bytes, signature, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1))
+                    throw new InvalidDataException("安装包签名校验失败，已停止更新");
+            }
+        }
+        internal static string Download(string tag, string digest, out byte[] signature) {
+            if (!ValidTag(tag)) throw new InvalidDataException("仅可安装更高的正式版本");
+            ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+            string url = Root + tag + "/" + Asset;
+            signature = Fetch(url + ".sig", 4096);
+            byte[] bytes = Fetch(url, 64 * 1024 * 1024);
+            using (var sha = SHA256.Create()) {
+                string actual = "sha256:" + BitConverter.ToString(sha.ComputeHash(bytes)).Replace("-", "").ToLowerInvariant();
+                if (!String.Equals(actual, digest, StringComparison.Ordinal)) throw new InvalidDataException("安装包 SHA-256 不匹配");
+            }
+            Verify(bytes, signature, Application.ExecutablePath);
+            string dir = Path.Combine(Native.CacheDir(), "Updates", Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dir);
+            string file = Path.Combine(dir, Asset);
+            try {
+                using (var f = new FileStream(file, FileMode.CreateNew, FileAccess.Write, FileShare.None)) f.Write(bytes, 0, bytes.Length);
+                if (AssemblyName.GetAssemblyName(file).Version.ToString() != tag.TrimStart('v') + ".0") throw new InvalidDataException("安装包版本不匹配");
+                return file;
+            } catch { Cleanup(file); throw; }
+        }
+        internal static void Cleanup(string file) {
+            try { File.Delete(file); Directory.Delete(Path.GetDirectoryName(file)); } catch (Exception) { }
+        }
+    }
+
     internal class MainForm : Form
     {
         private readonly WebView2 web;
@@ -661,7 +728,7 @@ namespace BranchStudio
                 core.DownloadStarting += OnDownloadStarting;
                 core.WebMessageReceived += OnWebMessage;
                 core.NewWindowRequested += delegate(object newWindowSource, CoreWebView2NewWindowRequestedEventArgs args) {
-                    if (!System.Text.RegularExpressions.Regex.IsMatch(args.Uri, @"\Ahttps://github\.com/1485666132/branch-studio/releases/tag/v?[0-9]+\.[0-9]+\.[0-9]+\z")) return;
+                    if (!System.Text.RegularExpressions.Regex.IsMatch(args.Uri, @"\Ahttps://github\.com/1485666132/branch-studio/releases/(latest|tag/v?[0-9]+\.[0-9]+\.[0-9]+)\z")) return;
                     args.Handled = true;
                     try { Process.Start(new ProcessStartInfo(args.Uri) { UseShellExecute = true }); }
                     catch (Exception) { MessageBox.Show("请在浏览器中打开：" + args.Uri); }
@@ -745,7 +812,41 @@ namespace BranchStudio
         }
 
         // 页面里的存储、导出都走这条通道，落到本地文件上
-        private void OnWebMessage(object sender, CoreWebView2WebMessageReceivedEventArgs e)
+        [DllImport("user32.dll", CharSet=CharSet.Unicode)]
+        private static extern int RegisterWindowMessage(string name);
+        private static readonly int setupMessage = RegisterWindowMessage("BranchStudio.SaveBeforeSetup.v1");
+        private int setupToken, setupState;
+        private bool updating;
+        private void EndSetupRequest() {
+            setupToken = setupState = 0;
+            web.Enabled = true;
+        }
+        protected override void WndProc(ref Message m) {
+            if (setupMessage == 0 || m.Msg != setupMessage) { base.WndProc(ref m); return; }
+            int token = unchecked((int)m.LParam.ToInt64());
+            m.Result = IntPtr.Zero;
+            if (token <= 0 || updating || core == null || web == null) return;
+            if (m.WParam == (IntPtr)1 && setupToken == 0) {
+                if (core.Source != Program.BaseUrl + "index.html") return;
+                setupToken = token; setupState = 1;
+                web.Enabled = false;
+                try {
+                    core.PostWebMessageAsJson("{\"setupSave\":" + token + "}");
+                    Task.Delay(30000).ContinueWith(delegate(Task t) {
+                        if (setupToken == token && setupState != 3) EndSetupRequest();
+                    }, TaskScheduler.FromCurrentSynchronizationContext());
+                } catch { EndSetupRequest(); return; }
+                m.Result = (IntPtr)1;
+            } else if (setupToken == token && m.WParam == (IntPtr)2) {
+                // Only the installer that observed a completed save may request exit.
+                if (setupState == 2) {
+                    setupState = 3;
+                    BeginInvoke(new Action(Close));
+                }
+                m.Result = (IntPtr)setupState;
+            } else if (setupToken == token && m.WParam == (IntPtr)3 && setupState != 3) EndSetupRequest();
+        }
+        private async void OnWebMessage(object sender, CoreWebView2WebMessageReceivedEventArgs e)
         {
             string id = null;
             string reply;
@@ -760,7 +861,41 @@ namespace BranchStudio
 
                 Dictionary<string, object> msg = DataStore.Parse(raw);
                 id = DataStore.Str(msg, "id");
-                object data = DataStore.Handle(DataStore.Str(msg, "cmd"), DataStore.Dict(msg, "args"));
+                string cmd = DataStore.Str(msg, "cmd");
+                var parameters = DataStore.Dict(msg, "args");
+                if (cmd == "setupSaved") {
+                    if (setupState == 1 && DataStore.Num(parameters,"token") == setupToken && e.Source == Program.BaseUrl + "index.html") {
+                        if (DataStore.Str(parameters,"result") == "saved") setupState = 2;
+                        else EndSetupRequest();
+                    }
+                    return;
+                }
+                if (cmd == "installRelease") {
+                    if (e.Source != Program.BaseUrl + "index.html" || core.Source != e.Source || updating || setupToken != 0) throw new InvalidOperationException("更新请求无效");
+                    string tag = DataStore.Str(parameters, "tag"), digest = DataStore.Str(parameters, "digest");
+                    string file = null, originalPath = Application.ExecutablePath;
+                    updating = true;
+                    try {
+                        byte[] signature = null;
+                        file = await Task.Run(() => DesktopUpdate.Download(tag, digest, out signature));
+                        using (var locked = File.Open(file, FileMode.Open, FileAccess.Read, FileShare.Read)) {
+                            if (locked.Length > 64 * 1024 * 1024) throw new InvalidDataException("文件已变化");
+                            DesktopUpdate.Verify(File.ReadAllBytes(file), signature, originalPath);
+                            core.PostWebMessageAsJson("{\"updatePhase\":\"install\"}");
+                            int pid = Process.GetCurrentProcess().Id;
+                            int code = await Task.Run(() => {
+                                using (var setup = Process.Start(new ProcessStartInfo(file, "--update " + pid) { UseShellExecute = true, WorkingDirectory = Path.GetDirectoryName(file) })) {
+                                    setup.WaitForExit(); return setup.ExitCode;
+                                }
+                            });
+                            if (code != 0 || FileVersionInfo.GetVersionInfo(originalPath).FileVersion != tag.TrimStart('v') + ".0") throw new IOException("安装失败，请关闭其他占用程序后重试");
+                        }
+                        Process.Start(new ProcessStartInfo(originalPath, "--after-update") { UseShellExecute = false });
+                        updating = false;
+                        Close(); return;
+                    } finally { updating = false; if (file != null) DesktopUpdate.Cleanup(file); }
+                }
+                object data = DataStore.Handle(cmd, parameters);
                 reply = DataStore.Reply(id, true, data, null);
             }
             catch (Exception ex)
@@ -840,7 +975,7 @@ namespace BranchStudio
         {
             if (e.KeyCode == Keys.F5)
             {
-                if (core != null) core.Reload();
+                if (core != null && !updating && setupToken == 0) core.Reload();
                 e.Handled = true;
                 e.SuppressKeyPress = true;
                 return;
@@ -909,6 +1044,7 @@ namespace BranchStudio
 
         private void OnFormClosing(object sender, FormClosingEventArgs e)
         {
+            if ((updating || setupState == 1 || setupState == 2) && e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; return; }
             SaveBounds();
             msgTimer.Stop();
         }

@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>剧情分支编辑器 · Branch Studio</title>
+<link rel="stylesheet" href="style.css" />
+</head>
+<body>
+<div class="app">
+
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark"></span>
+      <span class="brand-text">
+        <b>剧情分支编辑器</b>
+        <i>Branch Studio</i>
+      </span>
+    </div>
+
+    <div class="tools">
+      <div class="group">
+        <button class="btn proj-btn" id="btn-projects" title="切换 / 新建项目">
+          <span class="sq s-proj">项</span>项目
+        </button>
+      </div>
+
+      <div class="group" id="add-tools">
+        <button class="btn add" data-add="start"   title="添加起点节点"><span class="sq s-start">起</span>起点</button>
+        <button class="btn add" data-add="scene"   title="添加场景 / 台词节点"><span class="sq s-scene">景</span>场景</button>
+        <button class="btn add" data-add="choice"  title="添加选项节点（多分支出口）"><span class="sq s-choice">选</span>选项</button>
+        <button class="btn add" data-add="condition" title="添加条件节点（是 / 否）"><span class="sq s-cond">条</span>条件</button>
+        <button class="btn add" data-add="ending"  title="添加结局节点"><span class="sq s-end">终</span>结局</button>
+        <button class="btn add" data-add="note"    title="添加备注便签"><span class="sq s-note">注</span>备注</button>
+      </div>
+
+      <div class="group">
+        <button class="btn icon" id="btn-undo" title="撤销 (Ctrl+Z)" disabled>↶</button>
+        <button class="btn icon" id="btn-redo" title="重做 (Ctrl+Shift+Z)" disabled>↷</button>
+      </div>
+
+      <div class="group">
+        <select class="layout-mode flow" id="direction" aria-label="分支方向" title="切换方向并整理未固定节点"><option value="right">横向 →</option><option value="down">竖向 ↓</option></select>
+        <select class="layout-mode flow" id="connector" aria-label="连线样式" title="连接线样式"><option value="curve">曲线</option><option value="elbow">直角折线</option></select>
+        <select id="layout-mode" class="layout-mode" aria-label="整理方式" title="智能层级按列整体居中；树形排序让每层子节点围绕父节点展开；选好后点击整理">
+          <option value="smart" title="按列居中，尽量减少交叉；绕开固定节点">智能层级</option>
+          <option value="tree" title="每层子节点围绕上一级父节点居中；绕开固定节点">树形排序</option>
+        </select>
+        <button class="btn" id="btn-auto" title="按所选方式自动整理布局">整理</button>
+        <button class="btn" id="btn-fit" title="适应画布 (Ctrl+0)">适应</button>
+      </div>
+
+      <div class="group">
+        <button class="btn accent" id="btn-preview" title="从起点走一遍剧情">▶ 预览</button>
+        <button class="btn" id="btn-check" title="检查死路 / 未连接分支 / 孤立节点">检查</button>
+      </div>
+
+      <div class="group">
+        <button class="btn" id="btn-import" title="导入 JSON 剧本">导入</button>
+        <button class="btn" id="btn-export" title="导出 JSON 剧本">导出</button>
+        <button class="btn" id="btn-export-png" aria-haspopup="dialog" title="导出整张剧情图：SVG 矢量图或 1–4 倍 PNG">导出图</button>
+        <button class="btn" id="btn-help" aria-haspopup="dialog" title="查看使用说明与快捷键">使用说明</button>
+      </div>
+    </div>
+
+    <div class="zoomgroup">
+      <button class="btn icon" id="btn-zoom-out" title="缩小">−</button>
+      <span class="zoom-label" id="zoom-label">100%</span>
+      <button class="btn icon" id="btn-zoom-in" title="放大">＋</button>
+    </div>
+  </header>
+
+  <div class="search-dock" id="search-dock" hidden></div>
+
+  <main class="workspace">
+    <div class="canvas" id="canvas">
+      <div class="world" id="world">
+        <svg class="edges" id="edges">
+          <defs>
+            <marker id="arrow" viewBox="0 0 10 10" refX="9.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 0 L 10 5 L 0 10 z" fill="#54657e"></path>
+            </marker>
+            <marker id="arrow-back" viewBox="0 0 10 10" refX="9.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 0 L 10 5 L 0 10 z" fill="#bb9aeb"></path>
+            </marker>
+            <marker id="arrow-sel" viewBox="0 0 10 10" refX="9.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 0 L 10 5 L 0 10 z" fill="#7c9cff"></path>
+            </marker>
+          </defs>
+          <g id="edge-layer"></g>
+          <path id="temp-edge" class="temp-edge" d=""></path>
+        </svg>
+        <div class="nodes" id="nodes"></div>
+      </div>
+      <div class="canvas-hint" id="canvas-hint">拖空白处平移 · Ctrl 单击增选 · Ctrl / Shift 框选 · 拖圆点连线 · 拖至边缘自动平移 · 滚轮缩放 · 右键菜单</div>
+    </div>
+
+    <aside class="inspector" id="inspector"></aside>
+  </main>
+
+  <footer class="statusbar">
+    <span id="stat-nodes">0 节点</span>
+    <span class="sep"></span>
+    <span id="stat-edges">0 连线</span>
+    <span class="sep"></span>
+    <span id="stat-choices">0 选择点</span>
+    <span class="sep"></span>
+    <span id="stat-endings">0 结局</span>
+    <span class="sep"></span>
+    <span id="stat-save" class="dim">已自动保存</span>
+    <span class="sep"></span>
+    <span id="proj-name" class="proj-name" title="当前项目"></span>
+    <div class="grow"></div>
+    <span id="stat-hint" class="dim">就绪</span>
+  </footer>
+
+</div>
+
+<input type="file" id="file-input" accept=".json,application/json" hidden />
+<div class="modal-root" id="modal-root"></div>
+
+<script src="app.js"></script>
+</body>
+</html>

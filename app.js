@@ -1,0 +1,4787 @@
+/* =====================================================================
+   剧情分支编辑器 · Branch Studio
+   纯前端 · 无依赖 · 单页应用
+   ===================================================================== */
+(function () {
+  'use strict';
+
+  /* ============================ 常量 ============================ */
+
+  const NODE_W = 66;
+  const GRID = 24;
+  const PAN_BAND = 56;       // 画布边缘的触发范围，单位为屏幕 CSS 像素
+  const PAN_SPEED = 320;     // 到达边界时每秒平移的最大像素数，不随缩放变化
+  const STORE_KEY = 'branch-studio:autosave:v1';
+
+  const TYPES = {
+    start:     { label: '起点', color: '#3ddc97', multi: false, hasIn: true },
+    scene:     { label: '场景', color: '#6aa6ff', multi: false, hasIn: true },
+    choice:    { label: '选项', color: '#ffc247', multi: true,  hasIn: true },
+    condition: { label: '条件', color: '#b48cff', multi: true,  hasIn: true },
+    ending:    { label: '结局', color: '#ff6b8b', multi: false, hasIn: true },
+    note:      { label: '备注', color: '#8a93a3', multi: false, hasIn: false }
+  };
+
+  /* ============================ 状态 ============================ */
+
+  const S = {
+    doc: null,
+    view: { x: 0, y: 0, scale: 1 },
+    sel: new Set(),        // 选中的节点 id
+    selEdgeId: null,       // 选中的连线 id
+    spaceDown: false,
+    history: [],
+    future: [],
+    hoverTarget: null,     // 连线时悬停的目标节点
+    initialized: false
+  };
+
+  let searchState = { query: '', ids: [], index: -1, ref: null };
+
+  const el = {};
+
+  /* ============================ 小工具 ============================ */
+
+  const $ = (s, r) => (r || document).querySelector(s);
+  const $$ = (s, r) => Array.prototype.slice.call((r || document).querySelectorAll(s));
+
+  const uid = (p) => p + '_' + Math.random().toString(36).slice(2, 9);
+  const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
+
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+    }[c]));
+  }
+
+  // 只用 trim 判断是否为空，不改剧本里实际输入的文字和换行。
+  function textBlock(cls, value) {
+    if (!value || !value.trim()) return '';
+    return '<div class="' + cls + '">' + esc(value).replace(/\r\n?|\n/g, '<br>') + '</div>';
+  }
+
+  function nodeById(id) {
+    return S.doc.nodes.filter((n) => n.id === id)[0] || null;
+  }
+
+  function edgeById(id) {
+    return S.doc.edges.filter((e) => e.id === id)[0] || null;
+  }
+
+  function singleNode() {
+    if (S.selEdgeId || S.sel.size !== 1) return null;
+    return nodeById(Array.from(S.sel)[0]);
+  }
+
+  function titleOf(n) {
+    if (!n) return '未命名';
+    return n.title || n.speaker || (TYPES[n.type] || TYPES.scene).label;
+  }
+
+  function nodeSearchText(n) {
+    const parts = [n.title, n.speaker, n.text];
+    const expressions = [];
+    if (n.type === 'condition') expressions.push(...conditionExpressions(n));
+    for (const expression of n.conditions || []) expressions.push(expression);
+    for (const option of n.options || []) {
+      parts.push(option.text, option.title, option.label, option.speaker, option.description);
+      for (const key of Object.keys(option)) {
+        const value = option[key];
+        if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') parts.push(value);
+      }
+      expressions.push(...(option.conditions || []));
+      for (const effect of option.effects || []) {
+        const variable = (S.doc.variables || []).find(v => v.id === effect.varId);
+        parts.push(variable && variable.name, effectText(effect));
+      }
+    }
+    for (const effect of n.effects || []) {
+      const variable = (S.doc.variables || []).find(v => v.id === effect.varId);
+      parts.push(variable && variable.name, effectText(effect));
+    }
+    for (const key of Object.keys(n)) {
+      const value = n[key];
+      if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') parts.push(value);
+    }
+    parts.push(...expressions.map(expressionText));
+    return parts.filter(v => v != null).join('\n').toLocaleLowerCase();
+  }
+
+  function findSearchMatches(query) {
+    const needle = String(query || '').trim().toLocaleLowerCase();
+    return needle ? S.doc.nodes.filter(n => nodeSearchText(n).includes(needle)).map(n => n.id) : [];
+  }
+
+  function focusSearchResult(index) {
+    if (!searchState.ids.length) return;
+    searchState.index = (index + searchState.ids.length) % searchState.ids.length;
+    const id = searchState.ids[searchState.index];
+    selectNode(id, false);
+    const node = el.nodes.querySelector('.node[data-id="' + CSS.escape(id) + '"]');
+    if (node) {
+      centerOn(id);
+    }
+    updateSearchStatus();
+  }
+
+  function updateSearchStatus() {
+    if (!searchState.ref) return;
+    const status = searchState.ref.modal.querySelector('#node-search-status');
+    if (status) status.textContent = searchState.ids.length ? (searchState.index + 1) + ' / ' + searchState.ids.length + ' 个节点' : '没有匹配的节点';
+    searchState.ref.modal.querySelector('#node-search-prev').disabled = !searchState.ids.length;
+    searchState.ref.modal.querySelector('#node-search-next').disabled = !searchState.ids.length;
+  }
+
+  function closeNodeSearch() {
+    if (!searchState.ref) return;
+    searchState.ref.close();
+  }
+
+  function openNodeSearch() {
+    if (searchState.ref) {
+      const input = searchState.ref.modal.querySelector('#node-search-input');
+      input.focus(); input.select(); return;
+    }
+    const dock = $('#search-dock');
+    if (!dock) return;
+    dock.hidden = false;
+    dock.innerHTML = '<span class="search-dock-label">搜索节点</span><input id="node-search-input" type="search" autocomplete="off" placeholder="文本、条件、操作…" aria-label="搜索节点中的所有文本"><span class="node-search-status" id="node-search-status" aria-live="polite">输入内容开始搜索</span><button class="btn icon" id="node-search-prev" title="上一个结果 (↑)">↑</button><button class="btn icon" id="node-search-next" title="下一个结果 (↓)">↓</button><button class="btn icon" id="node-search-close" title="关闭搜索 (Esc)">×</button>';
+    const ref = { modal: dock, close: function () { dock.hidden = true; dock.replaceChildren(); searchState.ref = null; } };
+    searchState.ref = ref;
+    const input = ref.modal.querySelector('#node-search-input');
+    function refresh() {
+      searchState.query = input.value;
+      searchState.ids = findSearchMatches(searchState.query);
+      searchState.index = -1;
+      if (searchState.ids.length) focusSearchResult(0);
+      else updateSearchStatus();
+    }
+    input.addEventListener('input', refresh);
+    input.addEventListener('keydown', function (e) {
+      if (e.key === 'ArrowDown' || e.key === 'Enter') { e.preventDefault(); focusSearchResult(searchState.index + 1); }
+      else if (e.key === 'ArrowUp') { e.preventDefault(); focusSearchResult(searchState.index - 1); }
+    });
+    ref.modal.querySelector('#node-search-prev').addEventListener('click', function () { focusSearchResult(searchState.index - 1); input.focus(); });
+    ref.modal.querySelector('#node-search-next').addEventListener('click', function () { focusSearchResult(searchState.index + 1); input.focus(); });
+    ref.modal.querySelector('#node-search-close').addEventListener('click', closeNodeSearch);
+    updateSearchStatus();
+    setTimeout(function () { input.focus(); }, 0);
+  }
+
+  /* 一个节点的所有「输出端口」 */
+  function outPorts(n) {
+    if (!n) return [];
+    if (n.type === 'start' || n.type === 'scene') return [{ port: 'out', label: '' }];
+    if (n.type === 'ending' && n.hasOut) return [{ port: 'out', label: '继续' }];
+    if (n.type === 'choice') {
+      return (n.options || []).map((o) => ({ port: o.id, label: o.text }));
+    }
+    if (n.type === 'condition') {
+      return [
+        { port: 'yes', label: '是' },
+        { port: 'no', label: '否' }
+      ];
+    }
+    return [];
+  }
+
+  function hasInPort(n) {
+    return !!(n && n.type !== 'note');
+  }
+
+  function edgeFromPort(nodeId, port) {
+    return S.doc.edges.filter((e) => e.from === nodeId && e.fromPort === port)[0] || null;
+  }
+
+  /* ============================ 文档模型 ============================ */
+
+  function makeNode(type, x, y, patch) {
+    const n = {
+      id: uid('n'),
+      type: type,
+      x: Math.round(x),
+      y: Math.round(y),
+      w: NODE_W,
+      title: '',
+      speaker: '',
+      text: '',
+      fixed: false,
+      options: [],
+      hasOut: false,
+      yes: '是',
+      no: '否'
+    };
+    if (type === 'choice') {
+      n.options = [
+        { id: uid('o'), text: '选项 A', effects:[], conditions:[] },
+        { id: uid('o'), text: '选项 B', effects:[], conditions:[] }
+      ];
+    }
+    if (patch) Object.keys(patch).forEach((k) => { n[k] = patch[k]; });
+    return n;
+  }
+
+  function blankDoc() {
+    const n = makeNode('start', 120, 240, { title: '序章' });
+    return {
+      version: 1,
+      variables: [],
+      title: '未命名剧本',
+      author: '',
+      desc: '',
+      nodes: [n],
+      edges: []
+    };
+  }
+
+  function demoDoc() {
+    const s = makeNode('start', 60, 300, { title: '序章', text: '四月的风把樱花吹进教室的窗户，落在摊开的课本上。' });
+    const q = makeNode('scene', 384, 288, {
+      title: '天台 · 放学后',
+      speaker: '我',
+      text: '她背对着夕阳站着，手里还攥着一封没送出去的信。风把裙角吹得发皱。'
+    });
+    const c = makeNode('choice', 708, 264, {
+      title: '她的问题',
+      text: '「你……会一直留在这里吗？」她的声音很轻，像是怕被风吹散。'
+    });
+    c.options = [
+      { id: uid('o'), text: '会，我会一直在。' },
+      { id: uid('o'), text: '以后的事，谁知道呢。' },
+      { id: uid('o'), text: '……（沉默地看着她）' }
+    ];
+
+    const a = makeNode('scene', 1032, 96, {
+      title: '天台 · 光',
+      speaker: '她',
+      text: '她愣了一下，然后笑起来。眼睛里有光，比夕阳还亮。'
+    });
+    const b = makeNode('scene', 1032, 320, {
+      title: '天台 · 折信',
+      speaker: '她',
+      text: '她低下头，把那封信仔细折好，放回口袋。「嗯，也是。」'
+    });
+    const d = makeNode('scene', 1032, 548, {
+      title: '天台 · 风',
+      speaker: '旁白',
+      text: '风从两人之间穿过。那句没出口的话，就这么被带走了。'
+    });
+
+    const ea = makeNode('ending', 1380, 96, { title: 'TRUE END · 樱花色的答案', text: '那年春天之后，天台上多了一个两个人的约定。' });
+    const eb = makeNode('ending', 1380, 320, { title: 'NORMAL END · 折好的信', text: '信没有送出去。但你们还是并排走下了楼梯。' });
+    const ed = makeNode('ending', 1380, 548, { title: 'BAD END · 沉默的天台', text: '很多年后你才明白，那天她其实在等一句话。' });
+
+    const nodes = [s, q, c, a, b, d, ea, eb, ed];
+    const edges = [
+      { id: uid('e'), from: s.id, fromPort: 'out', to: q.id, label: '' },
+      { id: uid('e'), from: q.id, fromPort: 'out', to: c.id, label: '' },
+      { id: uid('e'), from: c.id, fromPort: c.options[0].id, to: a.id, label: '' },
+      { id: uid('e'), from: c.id, fromPort: c.options[1].id, to: b.id, label: '' },
+      { id: uid('e'), from: c.id, fromPort: c.options[2].id, to: d.id, label: '' },
+      { id: uid('e'), from: a.id, fromPort: 'out', to: ea.id, label: '' },
+      { id: uid('e'), from: b.id, fromPort: 'out', to: eb.id, label: '' },
+      { id: uid('e'), from: d.id, fromPort: 'out', to: ed.id, label: '' }
+    ];
+
+    return {
+      version: 1,
+      variables: [],
+      title: '樱花色的答案',
+      author: '示例',
+      desc: '一个三选项三结局的小样例：从起点出发，经过一个场景、一个选择、三个分支，最后收束到三个结局。',
+      nodes: nodes,
+      edges: edges
+    };
+  }
+
+  /* ============================ 文档规范化 ============================ */
+
+  function normalizeVariables(raw) {
+    const seen = new Set();
+    return (Array.isArray(raw) ? raw : []).filter(v => v && typeof v === 'object').map(v => {
+      const id = typeof v.id === 'string' && v.id ? v.id : uid('v');
+      if (seen.has(id)) return null;
+      seen.add(id);
+      const type = v.type === 'boolean' ? 'boolean' : 'integer';
+      return {id, name:typeof v.name === 'string' ? v.name : '变量', type,
+        initial:type === 'boolean' ? v.initial === true : (Number.isFinite(Number(v.initial)) ? Math.trunc(Number(v.initial)) : 0)};
+    }).filter(Boolean);
+  }
+
+  function normalizeExpression(raw, variables) {
+    if (!raw || typeof raw !== 'object' || !variables.some(v=>v.id===raw.varId)) return null;
+    const v = variables.find(x=>x.id===raw.varId), ops = v.type==='boolean' ? ['==','!='] : ['==','!=','>','>=','<','<='];
+    if (!ops.includes(raw.op)) return null;
+    if (v.type==='boolean' && raw.value!==true && raw.value!==false) return null;
+    return {varId:v.id,op:raw.op,value:v.type==='boolean' ? raw.value===true : (Number.isFinite(Number(raw.value)) ? Math.trunc(Number(raw.value)) : 0)};
+  }
+
+  function normalizeEffects(raw, variables) {
+    return (Array.isArray(raw) ? raw : []).filter(x=>x && typeof x==='object').map(x=>{
+      const v=variables.find(y=>y.id===x.varId); if(!v) return null;
+      if(v.type==='boolean') return x.op==='toggle' ? {varId:v.id,op:'toggle'} : x.op==='set' && typeof x.value==='boolean' ? {varId:v.id,op:'set',value:x.value} : null;
+      if(!['add','set'].includes(x.op) || !Number.isFinite(Number(x.value))) return null;
+      return {varId:v.id,op:x.op,value:Math.trunc(Number(x.value))};
+    }).filter(Boolean);
+  }
+
+  function testExpression(expr, values) {
+    if (!expr) return true;
+    const a=values[expr.varId], b=expr.value;
+    return expr.op==='==' ? a===b : expr.op==='!=' ? a!==b : expr.op==='>' ? a>b :
+      expr.op==='>=' ? a>=b : expr.op==='<' ? a<b : expr.op==='<=' ? a<=b : false;
+  }
+
+  function applyEffects(effects, values) {
+    (effects || []).forEach(effect=>{
+      if (effect.op==='toggle') values[effect.varId]=!values[effect.varId];
+      else if(effect.op==='add') values[effect.varId]=Math.trunc((Number(values[effect.varId])||0)+effect.value);
+      else if(effect.op==='set') values[effect.varId]=effect.value;
+    });
+  }
+
+  function normalizeDoc(raw) {
+    if (!raw || typeof raw !== 'object') throw new Error('不是有效的剧本文件');
+    if (!Array.isArray(raw.nodes)) throw new Error('缺少 nodes 数组');
+    const doc = {
+      version: 1,
+      gapRight: validSpacing(raw.gapRight), gapDown: validSpacing(raw.gapDown),
+      vertical: raw.vertical === true, elbow: raw.elbow === true,
+      title: typeof raw.title === 'string' ? raw.title : '未命名剧本',
+      author: typeof raw.author === 'string' ? raw.author : '',
+      desc: typeof raw.desc === 'string' ? raw.desc : '',
+      variables: normalizeVariables(raw.variables),
+      nodes: [],
+      edges: []
+    };
+    const ids = new Set();
+    raw.nodes.forEach((n0, i) => {
+      if (!n0 || typeof n0 !== 'object') return;
+      const type = TYPES[n0.type] ? n0.type : 'scene';
+      const id = typeof n0.id === 'string' && n0.id && !ids.has(n0.id) ? n0.id : uid('n');
+      ids.add(id);
+      const n = makeNode(type, Number(n0.x) || 80 + i * 40, Number(n0.y) || 80 + i * 30);
+      n.id = id;
+      n.w = NODE_W;
+      n.title = typeof n0.title === 'string' ? n0.title : '';
+      n.speaker = typeof n0.speaker === 'string' ? n0.speaker : '';
+      n.text = typeof n0.text === 'string' ? n0.text : '';
+      n.fixed = n0.fixed === true;
+      n.hasOut = type === 'ending' && n0.hasOut === true;
+      if (type === 'ending') n.effects = normalizeEffects(n0.effects, doc.variables);
+      if (type === 'condition') {
+        const source = Array.isArray(n0.conditions) ? n0.conditions : (n0.condition ? [n0.condition] : []);
+        n.conditions = source.map(x => normalizeExpression(x, doc.variables)).filter(Boolean);
+      }
+      if (type === 'choice') {
+        const opts = Array.isArray(n0.options) ? n0.options : [];
+        n.options = opts.filter((o) => o && typeof o === 'object').map((o) => ({
+          id: typeof o.id === 'string' && o.id ? o.id : uid('o'),
+          text: typeof o.text === 'string' ? o.text : '',
+          effects: normalizeEffects(o.effects, doc.variables),
+          conditions: (Array.isArray(o.conditions) ? o.conditions : []).map(x=>normalizeExpression(x,doc.variables)).filter(Boolean)
+        }));
+        if (n.options.length < 1) {
+          n.options = [{ id: uid('o'), text: '选项 A', effects:[], conditions:[] }, { id: uid('o'), text: '选项 B', effects:[], conditions:[] }];
+        }
+      }
+      doc.nodes.push(n);
+    });
+    if (!doc.nodes.length) doc.nodes.push(makeNode('start', 120, 240, { title: '序章' }));
+
+    const byId = {};
+    doc.nodes.forEach((n) => { byId[n.id] = n; });
+    (Array.isArray(raw.edges) ? raw.edges : []).forEach((e0) => {
+      if (!e0 || typeof e0 !== 'object') return;
+      const from = byId[e0.from];
+      const to = byId[e0.to];
+      if (!from || !to) return;
+      if (!outPorts(from).some((p) => p.port === e0.fromPort)) return;
+      if (!hasInPort(to)) return;
+      if (from.id === to.id) return;
+      doc.edges.push({
+        id: typeof e0.id === 'string' && e0.id ? e0.id : uid('e'),
+        from: from.id,
+        fromPort: e0.fromPort,
+        to: to.id,
+        label: typeof e0.label === 'string' ? e0.label : ''
+      });
+    });
+    return doc;
+  }
+
+  /* 清掉指向已消失端口 / 节点的连线 */
+  function pruneEdges() {
+    const before = S.doc.edges.length;
+    S.doc.edges = S.doc.edges.filter((e) => {
+      const from = nodeById(e.from);
+      const to = nodeById(e.to);
+      if (!from || !to) return false;
+      if (!outPorts(from).some((p) => p.port === e.fromPort)) return false;
+      if (!hasInPort(to)) return false;
+      return true;
+    });
+    return before !== S.doc.edges.length;
+  }
+
+  /* ============================ 历史记录 ============================ */
+
+  let commitTimer = null;
+
+  function snapshot() {
+    return JSON.stringify(S.doc);
+  }
+
+  function initHistory() {
+    S.history = [snapshot()];
+    S.future = [];
+    updateUndoButtons();
+  }
+
+  /* 立即记录一次（结构性操作后调用） */
+  function commitNow() {
+    if (commitTimer) { clearTimeout(commitTimer); commitTimer = null; }
+    const s = snapshot();
+    if (S.history[S.history.length - 1] === s) return;
+    S.history.push(s);
+    if (S.history.length > 90) S.history.shift();
+    S.future = [];
+    updateUndoButtons();
+    autosave();
+  }
+
+  /* 输入类操作延迟记录，避免每次按键都进历史 */
+  function commitSoon() {
+    if (commitTimer) clearTimeout(commitTimer);
+    commitTimer = setTimeout(() => {
+      commitTimer = null;
+      commitNow();
+    }, 550);
+  }
+
+  function updateUndoButtons() {
+    if (!el.btnUndo) return;
+    el.btnUndo.disabled = S.history.length < 2;
+    el.btnRedo.disabled = S.future.length === 0;
+  }
+
+  function applySnapshot(str) {
+    if (activeDrag) activeDrag.cancel();
+    S.doc = normalizeDoc(JSON.parse(str));
+    S.sel = new Set();
+    S.selEdgeId = null;
+    render();
+    applyView();
+  }
+
+  function undo() {
+    if (commitTimer) { clearTimeout(commitTimer); commitTimer = null; commitNow(); }
+    if (S.history.length < 2) return;
+    S.future.push(S.history.pop());
+    applySnapshot(S.history[S.history.length - 1]);
+    updateUndoButtons();
+    autosave();
+  }
+
+  function redo() {
+    if (!S.future.length) return;
+    const s = S.future.pop();
+    S.history.push(s);
+    applySnapshot(s);
+    updateUndoButtons();
+    autosave();
+  }
+
+  /* ============================ 存储后端 ============================ */
+  /* 三种后端：
+     host  —— 独立版 exe 里，走 WebView2 宿主桥，文件直接落进「文档\Branch Studio」
+     fs    —— 浏览器里用 File System Access API 连到同一批文件（Chrome / Edge 支持）
+     local —— 兜底：浏览器本地存储（老版本就是这套） */
+
+  const DOC_PREFIX = 'bs:doc:';
+  const IDX_KEY = 'bs:index:v2';
+
+  /* 跟独立版 exe 里的宿主通信：window.chrome.webview 有时候是页面脚本跑起来
+     之后才注入的，所以这里不缓存，用的时候再取，必要时等一下。 */
+  const HOST = (function () {
+    const pending = new Map();
+    let seq = 0;
+    let bound = false;
+
+    function api() {
+      const wv = (window.chrome && window.chrome.webview) ? window.chrome.webview : null;
+      if (wv && !bound) {
+        bound = true;
+        wv.addEventListener('message', onMessage);
+      }
+      return wv;
+    }
+
+    function onMessage(ev) {
+      let msg = ev.data;
+      if (typeof msg === 'string') {
+        try { msg = JSON.parse(msg); } catch (e) { return; }
+      }
+      if (!msg || !msg.id) return;
+      const p = pending.get(msg.id) || pending.get(Number(msg.id)) || pending.get(String(msg.id));
+      if (!p) return;
+      pending.delete(msg.id);
+      clearTimeout(p.timer);
+      if (msg.ok) p.res(msg.data);
+      else p.rej(new Error(msg.error || '宿主返回错误'));
+    }
+
+    return {
+      available: function () { return !!api(); },
+
+      /* 等宿主对象出现（最多 ms 毫秒） */
+      wait: async function (ms) {
+        const t0 = Date.now();
+        while (Date.now() - t0 < ms) {
+          if (api()) return true;
+          await new Promise(function (r) { setTimeout(r, 50); });
+        }
+        return !!api();
+      },
+
+      call: function (cmd, args, timeoutMs) {
+        return new Promise(function (res, rej) {
+          const wv = api();
+          if (!wv) { rej(new Error('没有宿主')); return; }
+          /* id 一律用字符串：宿主那边是按字符串回传的 */
+          const id = String(++seq);
+          const timer = setTimeout(function () {
+            pending.delete(id);
+            rej(new Error('宿主没响应'));
+          }, timeoutMs || 20000);
+          pending.set(id, { res: res, rej: rej, timer: timer });
+          try {
+            wv.postMessage(JSON.stringify({ id: id, cmd: cmd, args: args || {} }));
+          } catch (e) {
+            clearTimeout(timer);
+            pending.delete(id);
+            rej(e);
+          }
+        });
+      }
+    };
+  })();
+
+  /* 浏览器里记住「上次连过的文件夹」，IndexedDB 能存句柄，localStorage 只能存字符串 */
+  const IDB = (function () {
+    let dbp = null;
+    function open() {
+      if (dbp) return dbp;
+      dbp = new Promise(function (res, rej) {
+        if (!window.indexedDB) { rej(new Error('浏览器不支持 IndexedDB')); return; }
+        const req = indexedDB.open('branchstudio', 1);
+        req.onupgradeneeded = function () { try { req.result.createObjectStore('kv'); } catch (e) { /* 已存在 */ } };
+        req.onsuccess = function () { res(req.result); };
+        req.onerror = function () { rej(req.error || new Error('IndexedDB 打不开')); };
+      });
+      return dbp;
+    }
+    function run(mode, fn) {
+      return open().then(function (db) {
+        return new Promise(function (res, rej) {
+          const r = fn(db.transaction('kv', mode).objectStore('kv'));
+          r.onsuccess = function () { res(r.result); };
+          r.onerror = function () { rej(r.error || new Error('IndexedDB 操作失败')); };
+        });
+      });
+    }
+    return {
+      get: function (k) { return run('readonly', function (st) { return st.get(k); }); },
+      set: function (k, v) { return run('readwrite', function (st) { return st.put(v, k); }); }
+    };
+  })();
+
+  const FSAPI = {
+    get supported() { return typeof window.showDirectoryPicker === 'function'; },
+    dir: null,
+    exportDir: null,
+
+    async restore() {
+      if (!this.supported) return null;
+      try {
+        const h = await IDB.get('dirHandle');
+        if (!h) return null;
+        let q = await h.queryPermission({ mode: 'readwrite' });
+        if (q === 'prompt') q = await h.requestPermission({ mode: 'readwrite' });
+        if (q === 'granted') { this.dir = h; return h; }
+      } catch (e) { /* 用户没连过 */ }
+      return null;
+    },
+
+    async pick(which) {
+      const h = await window.showDirectoryPicker({ id: 'branchstudio-' + which, mode: 'readwrite', startIn: 'documents' });
+      if (which === 'export') {
+        this.exportDir = h;
+      } else {
+        this.dir = h;
+        try { await IDB.set('dirHandle', h); } catch (e) { /* 存不进就每次重连 */ }
+      }
+      return h;
+    },
+
+    async need() {
+      if (this.dir) return this.dir;
+      const h = await this.restore();
+      if (h) return h;
+      throw new Error('还没连接文件夹');
+    },
+
+    async sub(name, create) {
+      const d = await this.need();
+      return d.getDirectoryHandle(name, { create: !!create });
+    },
+
+    async readText(file) {
+      const d=await this.sub('projects',false), parts=file.split('/');
+      const parent=parts.length===1?d:await d.getDirectoryHandle(parts[0]);
+      return (await (await parent.getFileHandle(parts.at(-1))).getFile()).text();
+    },
+
+    async writeText(file, text) {
+      const d = await this.sub('projects', true);
+      const parts=file.split('/'); let parent=d;
+      for(const part of parts.slice(0,-1)) parent=await parent.getDirectoryHandle(part,{create:true});
+      const fh = await parent.getFileHandle(parts[parts.length-1], { create: true });
+      const w = await fh.createWritable();
+      await w.write(text);
+      await w.close();
+    },
+
+    async locate(id) {
+      return (await this.listFiles()).find(f=>f.split('/').pop()===id+'.json');
+    },
+    async writeProject(file) {
+      const root=await this.sub('projects',true), old=await this.locate(file.id);
+      const base=folderName(file.title); let dir=base;
+      if(old?.includes('/')) {
+        const prev=old.split('/')[0];
+        try {
+          const h=await root.getDirectoryHandle(prev);
+          const owner=await this.readText(prev+'/.branch-owner').catch(()=>null);
+          if(owner===file.id && (prev===base || prev.indexOf(base+' (')===0)) dir=prev;
+        } catch(_) {}
+      }
+      for(let i=2;;i++) {
+        if(old===dir+'/'+file.id+'.json') break;
+        try {await root.getDirectoryHandle(dir);} catch(e){if(e.name==='NotFoundError') break; if(e.name!=='TypeMismatchError') throw e;}
+        dir=base+' ('+i+')';
+      }
+      file._folder=dir;
+      const path=dir+'/'+file.id+'.json';
+      if(old!==path) await this.writeText(dir+'/.branch-owner',file.id);
+      await this.writeText(path,JSON.stringify(file,null,2));
+      if(old && old!==path) {
+        const prev=old.split('/')[0], owner=old.includes('/')?await this.readText(prev+'/.branch-owner').catch(()=>null):null;
+        if(owner===file.id) await this.removeProject(old,file.id,true);
+        else await this.removeProject(old,file.id,false);
+      }
+    },
+    async removeProject(path,id,recursive=true) {
+      if(!path) return;
+      const root=await this.sub('projects',false);
+      if(!path.includes('/')) return root.removeEntry(path);
+      const [dir,name]=path.split('/');
+      const h=await root.getDirectoryHandle(dir);
+      const owned=await this.readText(dir+'/.branch-owner').catch(()=>null)===id;
+      if(recursive && !owned) { await h.removeEntry(name); return; }
+      if(owned && recursive) return root.removeEntry(dir,{recursive:true});
+      await h.removeEntry(name);
+      if(owned) await h.removeEntry('.branch-owner');
+      await root.removeEntry(dir).catch(()=>{});
+    },
+
+    async listFiles() {
+      const d = await this.sub('projects', false);
+      const out = [];
+      for await (const pair of d.entries()) {
+        if (pair[1] && pair[1].kind === 'file' && /\.json$/i.test(pair[0])) out.push(pair[0]);
+        if (pair[1] && pair[1].kind === 'directory') for await (const child of pair[1].entries()) if (child[1].kind==='file' && /\.json$/i.test(child[0])) {
+          if(child[0].endsWith('.json')) out.unshift(pair[0]+'/'+child[0]);
+        }
+      }
+      return out;
+    },
+
+    async writeExport(name, payload) {
+      const d = this.exportDir || await this.sub('exports', true);
+      const fh = await d.getFileHandle(name, { create: true });
+      const w = await fh.createWritable();
+      try {
+        await w.write(payload.blob || payload.text || '');
+        await w.close();
+      } catch (err) {
+        try { await w.abort(); } catch (_) { /* 可能已经关闭 */ }
+        throw err;
+      }
+    }
+  };
+
+  function projectMeta(id, raw) {
+    return {
+      id: id,
+      title: (raw && typeof raw.title === 'string' && raw.title) ? raw.title : '未命名剧本',
+      updatedAt: Number(raw && raw.updatedAt) || 0,
+      nodes: (raw && Array.isArray(raw.nodes)) ? raw.nodes.length : 0,
+      edges: (raw && Array.isArray(raw.edges)) ? raw.edges.length : 0,
+      folder: raw && raw._folder ? String(raw._folder) : id
+    };
+  }
+
+  function byUpdated(a, b) {
+    return (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0);
+  }
+
+  function folderName(title) {
+    const s=safeFileName(title).replace(/[\x00-\x1f]/g,'_').trim().replace(/[. ]+$/,'')||'未命名剧本';
+    return /^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(s)?'_'+s:s;
+  }
+
+  function validSpacing(v) {
+    return Number.isFinite(v) && v>=0 && v<=1000 ? v : null;
+  }
+  function projectFile(doc, id) {
+    return {
+      version: 2,
+      id: id,
+      _folder: folderName(doc.title),
+      title: doc.title || '未命名剧本',
+      author: doc.author || '',
+      desc: doc.desc || '',
+      gapRight: validSpacing(doc.gapRight), gapDown: validSpacing(doc.gapDown),
+      vertical: !!doc.vertical, elbow: !!doc.elbow,
+      variables: doc.variables || [],
+      nodes: doc.nodes,
+      edges: doc.edges,
+      updatedAt: Date.now()
+    };
+  }
+
+  function newProjectId() {
+    return 'p' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+  }
+
+  function timeNow() {
+    return new Date().toLocaleTimeString('zh-CN', { hour12: false });
+  }
+
+  const Store = {
+    backend: 'local',
+    info: { name: '', dataDir: '', projectsDir: '', exportsDir: '' },
+
+    /* 当前是不是真的在用文件夹（浏览器版要先手动连） */
+    useFolder() {
+      return this.backend === 'fs' && !!FSAPI.dir;
+    },
+
+    async init() {
+      /* 刚打开那一下，页面还没加载完，宿主的消息通道可能还没通，
+         所以先等 load，再带重试地问一次。 */
+      if (document.readyState !== 'complete') {
+        await new Promise(function (r) {
+          window.addEventListener('load', function () { r(); });
+          setTimeout(r, 3000);
+        });
+      }
+      if (await HOST.wait(1500)) {
+        for (let i = 0; i < 5; i++) {
+          try {
+            const info = await HOST.call('info', {}, 1500);
+            if (info) this.info = info;
+            this.backend = 'host';
+            this.hostError = null;
+            return this.backend;
+          } catch (e) {
+            this.hostError = String((e && e.message) || e);
+            await new Promise(function (r) { setTimeout(r, 400); });
+          }
+        }
+      }
+      /* 浏览器里默认用本地存储；之前连过文件夹就继续用文件夹 */
+      this.backend = 'local';
+      try {
+        const h = await FSAPI.restore();
+        if (h) this.backend = 'fs';
+      } catch (e) { /* 没连过 */ }
+      return this.backend;
+    },
+
+    listLocal() {
+      let idx = [];
+      try { idx = JSON.parse(localStorage.getItem(IDX_KEY) || '[]'); } catch (e) { idx = []; }
+      return (Array.isArray(idx) ? idx : [])
+        .filter(function (p) { return p && p.id; })
+        .sort(byUpdated);
+    },
+
+    async list() {
+      if (this.backend === 'host') {
+        const arr = await HOST.call('list');
+        return (Array.isArray(arr) ? arr : []).slice().sort(byUpdated);
+      }
+    if (this.useFolder()) {
+        try {
+          const files = await FSAPI.listFiles();
+          const out = [];
+          for (let i = 0; i < files.length; i++) {
+            const f = files[i];
+            if (!/\.json$/i.test(f)) continue;
+            try {
+              const raw = JSON.parse(await FSAPI.readText(f));
+              const meta=projectMeta(String((raw && raw.id) || f.replace(/\.json$/i, '')), raw);
+              meta.folder=f.includes('/')?f.split('/')[0]:''; if(f.split('/').pop()===meta.id+'.json' && !out.some(p=>p.id===meta.id)) out.push(meta);
+            } catch (e) { /* 坏文件跳过 */ }
+          }
+          return out.sort(byUpdated);
+        } catch (e) {
+          /* 文件夹读不了就先退回本地那份 */
+          return this.listLocal();
+        }
+      }
+      return this.listLocal();
+    },
+
+    readLocal(id) {
+      const raw = localStorage.getItem(DOC_PREFIX + id);
+      if (!raw) throw new Error('找不到项目');
+      return normalizeDoc(JSON.parse(raw));
+    },
+
+    async read(id) {
+      if (!id) throw new Error('没有项目 id');
+      if (this.backend === 'host') return normalizeDoc(await HOST.call('read', { id: id }));
+      if (this.useFolder()) {
+        try {
+          const path=await FSAPI.locate(id);
+          return normalizeDoc(JSON.parse(await FSAPI.readText(path)));
+        } catch (e) { /* 文件夹里没有这份，看本地 */ }
+      }
+      return this.readLocal(id);
+    },
+
+    async write(id, doc) {
+      if (!id) return;
+      const file = projectFile(doc, id);
+      if (this.backend === 'host') {
+        await HOST.call('write', { id: id, text: JSON.stringify(file) });
+        return;
+      }
+      this.touchIndex(id, file);
+      if (this.useFolder()) {
+        const job=(this.queue||Promise.resolve()).catch(()=>{}).then(()=>FSAPI.writeProject(file));
+        this.queue=job; await job; return;
+      }
+      try { localStorage.setItem(DOC_PREFIX + id, JSON.stringify(file)); } catch (e) { /* 空间满了 */ }
+    },
+
+    touchIndex(id, file) {
+      let idx = [];
+      try { idx = JSON.parse(localStorage.getItem(IDX_KEY) || '[]'); } catch (e) { idx = []; }
+      if (!Array.isArray(idx)) idx = [];
+      const meta = projectMeta(id, file);
+      let at = -1;
+      for (let i = 0; i < idx.length; i++) if (idx[i] && idx[i].id === id) { at = i; break; }
+      if (at >= 0) idx[at] = meta; else idx.unshift(meta);
+      try { localStorage.setItem(IDX_KEY, JSON.stringify(idx.slice(0, 200))); } catch (e) { /* 满了就算了 */ }
+    },
+
+    async remove(id) {
+      if (!id) return;
+      if (this.backend === 'host') { await HOST.call('remove', {id}); return; }
+      if(this.useFolder()) {await this.queue; await FSAPI.removeProject(await FSAPI.locate(id),id);}
+      localStorage.removeItem(DOC_PREFIX + id);
+      const rest = this.listLocal().filter(function (p) { return p.id !== id; });
+      try { localStorage.setItem(IDX_KEY, JSON.stringify(rest)); } catch (e) { /* 忽略 */ }
+    },
+
+    /* 只在桌面桥接时编码二进制；大图走 WebView2 的下载事件，仍存到用户的导出目录。 */
+    async saveFile(name, payload) {
+      if (this.backend === 'host') {
+        if (payload.blob && payload.blob.size > 8 * 1024 * 1024) return null;
+        return await HOST.call('save', {
+          name: name,
+          projectId: PROJ.id,
+          projectFolder: folderName(S.doc.title),
+          text: payload.text || '',
+          base64: payload.blob ? await blobToBase64(payload.blob) : ''
+        });
+      }
+      if (FSAPI.exportDir || this.useFolder()) {
+        const d=FSAPI.exportDir || await FSAPI.sub('exports',true);
+        const source=this.useFolder()?await FSAPI.locate(PROJ.id):null;
+        const folder=await d.getDirectoryHandle(source?.includes('/')?source.split('/')[0]:folderName(S.doc.title),{create:true});
+        const fh=await folder.getFileHandle(name,{create:true}); const w=await fh.createWritable(); await w.write(payload.blob||payload.text||''); await w.close();
+        name=folder.name+'/'+name;
+        return { path: name };
+      }
+      return null;
+    },
+
+    async chooseExportDir() {
+      if (this.backend === 'host') {
+        const r = await HOST.call('chooseExportDir');
+        if (r && r.exportsDir) this.info.exportsDir = r.exportsDir;
+        return this.info.exportsDir || '';
+      }
+      if (FSAPI.supported) {
+        const h = await FSAPI.pick('export');
+        return h ? h.name : '';
+      }
+      return '';
+    },
+
+    async connectFolder() {
+      if (!FSAPI.supported) return false;
+      const h = await FSAPI.pick('data');
+      if (!h) return false;
+      const prev = this.backend;
+      this.backend = 'fs';
+      try {
+        const local = this.listLocal();
+        for (let i = 0; i < local.length; i++) {
+          let doc = null;
+          try { doc = this.readLocal(local[i].id); } catch (e) { continue; }
+          await FSAPI.writeProject(projectFile(doc,local[i].id));
+        }
+        toast('已连上「' + h.name + '」，' + local.length + ' 个项目已迁进去');
+      } catch (e) {
+        this.backend = prev;
+        toast('连接失败：' + (e && e.message ? e.message : '未知'));
+        return false;
+      }
+      return true;
+    },
+
+    async openDir(which) {
+      if (this.backend !== 'host') return false;
+      await HOST.call('openDir', { which: which || 'data' });
+      return true;
+    },
+
+    label() {
+      if (this.backend === 'host') return this.info.dataDir || '文档\\Branch Studio';
+      if (this.useFolder()) return '已连接文件夹：' + FSAPI.dir.name;
+      return '浏览器本地存储';
+    },
+
+    exportLabel() {
+      if (this.backend === 'host') return this.info.exportsDir || '数据文件夹下的 exports';
+      if (FSAPI.exportDir) return '已连接文件夹：' + FSAPI.exportDir.name;
+      if (this.useFolder()) return '数据文件夹下的 exports';
+      return '浏览器默认下载目录';
+    }
+  };
+
+  /* ============================ 项目（多剧本） ============================ */
+
+  const PROJ = { id: '', list: [], ready: false };
+
+  function updateProjectLabel() {
+    const name = (S && S.doc && S.doc.title) ? S.doc.title : '未命名剧本';
+    if (el.projName) el.projName.textContent = name;
+    if (el.btnProjects) el.btnProjects.setAttribute('title', '当前项目：' + name + '（点这里切换）');
+    document.title = name + ' · 剧情分支编辑器';
+  }
+
+  async function refreshProjects() {
+    try {
+      PROJ.list = await Store.list();
+    } catch (e) {
+      PROJ.list = [];
+    }
+    PROJ.ready = true;
+    return PROJ.list;
+  }
+
+  async function flushSave(quiet) {
+    if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
+    if (!PROJ.id) return;
+    try {
+      await Store.write(PROJ.id, S.doc);
+      if (el.statSave && !quiet) el.statSave.textContent = '已保存 ' + timeNow();
+    } catch (e) {
+      if (el.statSave) el.statSave.textContent = '保存失败：' + (e && e.message ? e.message : '未知');
+    }
+  }
+
+  async function rememberProject() {
+    try { await IDB.set('lastProject', PROJ.id); } catch (e) { /* 记不住就按最近修改排序 */ }
+  }
+
+  async function switchProject(id) {
+    if (!id) return false;
+    if (id === PROJ.id) return true;
+    await flushSave(true);
+    let doc = null;
+    try {
+      doc = await Store.read(id);
+    } catch (e) {
+      toast('打不开这个项目：' + (e && e.message ? e.message : '未知错误'));
+      return false;
+    }
+    PROJ.id = id;
+    setDoc(doc, { keepProject: true });
+    await rememberProject();
+    if (el.statSave) el.statSave.textContent = '已切到「' + (doc.title || '未命名剧本') + '」';
+    toast('已切到「' + (doc.title || '未命名剧本') + '」');
+    return true;
+  }
+
+  async function createProject(doc, notice) {
+    await flushSave(true);
+    const id = newProjectId();
+    doc = doc || blankDoc();
+    PROJ.id = id;
+    setDoc(doc, { keepProject: true });
+    try {
+      await Store.write(id, S.doc);
+      await rememberProject();
+    } catch (e) {
+      toast('新建失败：' + (e && e.message ? e.message : '未知'));
+    }
+    await refreshProjects();
+    updateProjectLabel();
+    if (el.statSave) el.statSave.textContent = '新项目已就绪';
+    if (notice) toast(notice);
+  }
+
+  /* ============================ 自动保存 ============================ */
+
+  let saveTimer = null;
+
+  function autosave() {
+    updateProjectLabel();
+    if (saveTimer) clearTimeout(saveTimer);
+    saveTimer = setTimeout(function () { flushSave(); }, 700);
+  }
+
+  /* 老版本的自动保存里那份稿子，第一次启动新版时接过来 */
+  function takeLegacyDoc() {
+    try {
+      const raw = localStorage.getItem(STORE_KEY);
+      if (raw) return normalizeDoc(JSON.parse(raw));
+    } catch (e) { /* 老数据坏了就不管它 */ }
+    return demoDoc();
+  }
+
+  /* ============================ 项目弹窗 ============================ */
+
+  function projectRowsHTML() {
+    return PROJ.list.map(function (p) {
+      const cur = p.id === PROJ.id;
+      const when = p.updatedAt ? new Date(p.updatedAt).toLocaleString('zh-CN', { hour12: false }) : '';
+      return '<div class="proj-row' + (cur ? ' cur' : '') + '">' +
+        '<div class="proj-main">' +
+          '<div class="proj-title">' + esc(p.title) + (cur ? '<span class="proj-flag">当前</span>' : '') + '</div>' +
+          '<div class="proj-meta">' + (p.nodes || 0) + ' 节点 · ' + (p.edges || 0) + ' 连线' + (when ? ' · ' + when : '') + '</div>' +
+        '</div>' +
+        '<div class="proj-acts">' +
+          (cur
+            ? '<button class="mini" disabled>在用</button>'
+            : '<button class="mini" data-pv-open="' + esc(p.id) + '">打开</button>') +
+          '<button class="mini" data-pv-rename="' + esc(p.id) + '">改名</button>' +
+          (cur ? '' : '<button class="mini danger" data-pv-del="' + esc(p.id) + '">删除</button>') +
+        '</div>' +
+      '</div>';
+    }).join('');
+  }
+
+  async function openProjects() {
+    await refreshProjects();
+    const hasTs = PROJ.list.length;
+    const body =
+      '<div class="proj-box">' +
+        '<div class="proj-where">' +
+          '<div><span class="proj-k">数据文件夹</span><span class="proj-v">' + esc(Store.label()) + '</span></div>' +
+          '<div><span class="proj-k">文件导出到</span><span class="proj-v">' + esc(Store.exportLabel()) + '</span></div>' +
+        '</div>' +
+        '<div class="proj-tools">' +
+          '<button class="btn" data-pv="new">新建项目</button>' +
+          '<button class="btn" data-pv="import">导入 JSON</button>' +
+          (Store.backend === 'host' ? '<button class="btn" data-pv="opendir">打开数据文件夹</button>' : '') +
+          (Store.backend === 'host' ? '<button class="btn" data-pv="openexp">打开导出文件夹</button>' : '') +
+          (Store.backend === 'local' && FSAPI.supported ? '<button class="btn" data-pv="connect">连接文件夹…</button>' : '') +
+          '<button class="btn" data-pv="exportdir">换导出位置…</button>' +
+        '</div>' +
+        (Store.backend === 'local'
+          ? '<div class="proj-hint">浏览器版默认把项目存在浏览器里；想直接读写文件，点「连接文件夹…」选一个目录（独立版不用这一步）。</div>'
+          : '') +
+        '<div class="proj-list">' +
+          (hasTs ? projectRowsHTML() : '<div class="proj-empty">还没有项目，点「新建项目」开始。</div>') +
+        '</div>' +
+      '</div>';
+
+    const ref = openModal({
+      title: '项目',
+      wide: true,
+      body: body,
+      footer: '<span class="modal-note">切换项目不会清空当前剧本：先存盘，再打开另一个。</span>' +
+        '<div class="grow"></div><button class="btn" data-close>关闭</button>',
+      onMount: function (modal) {
+        modal.querySelector('.modal-body').addEventListener('click', async function (e) {
+          const b = e.target.closest('button');
+          if (!b || b.disabled) return;
+          const openId = b.getAttribute('data-pv-open');
+          const rnId = b.getAttribute('data-pv-rename');
+          const delId = b.getAttribute('data-pv-del');
+          const act = b.getAttribute('data-pv');
+
+          if (openId) {
+            const ok = await switchProject(openId);
+            if (ok) ref.close();
+            return;
+          }
+          if (rnId) {
+            const p = PROJ.list.filter(function (x) { return x.id === rnId; })[0];
+            renameProject(rnId, p ? p.title : '');
+            return;
+          }
+          if (delId) {
+            const p = PROJ.list.filter(function (x) { return x.id === delId; })[0];
+            showConfirm('删除项目「' + (p ? p.title : '') + '」？将永久删除项目源目录及里面的所有文件，保留已导出文件。', '删除', async function () {
+              try {
+                await Store.remove(delId);
+                await refreshProjects();
+                toast('已删除');
+              } catch (err) {
+                toast('删除失败：' + (err && err.message ? err.message : '未知'));
+              }
+              ref.close();
+              openProjects();
+            });
+            return;
+          }
+          if (act === 'new') {
+            ref.close();
+            await createProject(blankDoc(), '已新建空白剧本');
+            return;
+          }
+          if (act === 'import') {
+            el.fileInput.click();
+            return;
+          }
+          if (act === 'opendir') {
+            try { await Store.openDir('data'); } catch (err) { toast('打不开：' + err.message); }
+            return;
+          }
+          if (act === 'openexp') {
+            try { await Store.openDir('exports'); } catch (err) { toast('打不开：' + err.message); }
+            return;
+          }
+          if (act === 'connect') {
+            try {
+              const ok = await Store.connectFolder();
+              if (ok) { await refreshProjects(); ref.close(); openProjects(); }
+            } catch (err) {
+              toast('没连上：' + (err && err.message ? err.message : '已取消'));
+            }
+            return;
+          }
+          if (act === 'exportdir') {
+            try {
+              const p = await Store.chooseExportDir();
+              toast(p ? '导出位置：' + p : '已取消');
+              ref.close();
+              openProjects();
+            } catch (err) {
+              toast('没换成功：' + (err && err.message ? err.message : '已取消'));
+            }
+          }
+        });
+      }
+    });
+  }
+
+  function renameProject(id, oldTitle) {
+    const ref = openModal({
+      title: '项目改名',
+      body: '<div class="field"><label>剧本名</label>' +
+        '<input id="rn-input" type="text" maxlength="60" value="' + esc(oldTitle || '') + '" /></div>',
+      footer: '<div class="grow"></div><button class="btn" data-close>取消</button>' +
+        '<button class="btn primary" id="rn-ok">保存</button>',
+      onMount: function (modal) {
+        const input = modal.querySelector('#rn-input');
+        setTimeout(function () { input.focus(); input.select(); }, 30);
+        const done = async function () {
+          const v = String(input.value || '').trim() || '未命名剧本';
+          ref.close();
+          try {
+            if (id === PROJ.id) {
+              S.doc.title = v;
+              commitNow();
+              await flushSave();
+            } else {
+              const d = await Store.read(id);
+              d.title = v;
+              await Store.write(id, d);
+            }
+            await refreshProjects();
+            updateProjectLabel();
+            toast('已改名为「' + v + '」');
+          } catch (e) {
+            toast('改名失败：' + (e && e.message ? e.message : '未知'));
+          }
+        };
+        modal.querySelector('#rn-ok').addEventListener('click', done);
+        input.addEventListener('keydown', function (e) {
+          if (e.key === 'Enter') { e.preventDefault(); done(); }
+        });
+      }
+    });
+  }
+
+  /* ============================ 渲染 · 节点 ============================ */
+
+  function nodeHTML(n) {
+    const t = TYPES[n.type] || TYPES.scene;
+    const cls = ['node', 'type-' + n.type];
+    if (S.sel.has(n.id)) cls.push('is-sel');
+    if (n.fixed) cls.push('is-fixed');
+    if (S.hoverTarget === n.id) cls.push('hover-target');
+
+    const shownTitle = String(n.title || '').trim();
+    const head = '<div class="node-head">' +
+      '<span class="glyph">' + esc(t.label.charAt(0)) + '</span>' +
+      (shownTitle ? '<span class="node-title">' + esc(shownTitle) + '</span>' : '') +
+      (n.fixed ? '<span class="fixed-mark" title="已固定，自动整理不会移动此节点">◆</span>' : '') +
+      '<span class="node-tag">' + esc(t.label) + '</span>' +
+      '</div>';
+
+    const inPort = hasInPort(n) ? '<span class="port in" data-port="in"></span>' : '';
+    const dialogue = n.type === 'start' || n.type === 'scene';
+    const speaker = dialogue ? textBlock('speaker', n.speaker) : '';
+    const text = textBlock('node-text', n.text);
+    let body = speaker || text ? '<div class="node-body">' + speaker + text + '</div>' : '';
+    if(n.type==='ending'&&S.doc.vertical) body+=effectStack(n);
+    let extra = '';
+    let outPort = '';
+
+    if (dialogue) {
+      outPort = '<span class="port out" data-port="out" title="从这里拖出连线"></span>';
+    } else if (n.type === 'ending' && n.hasOut) {
+      outPort = '<span class="port out" data-port="out" title="从这里拖出连线（继续）"></span>';
+      } else if (t.multi) {
+        const ports = outPorts(n);
+        extra = (n.type==='condition'&&conditionExpressions(n).length?'<div class="node-conditions">'+conditionExpressions(n).map(x=>'<span class="choice-predicate">'+esc(expressionText(x))+'</span>').join('')+'</div>':'')+'<ul class="opts">' + ports.map((p, i) => {
+          const linked = !!edgeFromPort(n.id, p.port);
+          const option=n.type==='choice'?(n.options||[]).find(o=>o.id===p.port):null;
+
+          return '<li class="opt' + (linked ? '' : ' unlinked') + (n.type==='condition'?' condition-'+p.port:'') + '">' +
+            '<span class="opt-idx">' + (i + 1) + '</span>' +
+            (option?'<span class="opt-text">'+choiceLabel(option,p.label||'（未命名）')+'</span>':'<span class="opt-text"><span class="condition-outcome">'+esc(p.label)+'</span></span>')+
+            '<span class="port out" data-port="' + esc(p.port) + '" title="从这里拖出连线"></span>' +
+            '</li>';
+      }).join('') + '</ul>';
+    }
+
+    return '<div class="' + cls.join(' ') + '" data-id="' + esc(n.id) + '" data-type="' + esc(n.type) + '" style="left:' + n.x + 'px;top:' + n.y + 'px;width:' + adaptiveWidth(n) + 'px">' +
+      inPort + head + body + extra + (n.type==='ending'&&!S.doc.vertical?effectStack(n):'') + outPort + '</div>';
+  }
+
+  function renderNodes() {
+    el.nodes.classList.toggle('vertical', !!S.doc.vertical);
+    $('#direction').value = S.doc.vertical ? 'down' : 'right';
+    $('#connector').value = S.doc.elbow ? 'elbow' : 'curve';
+    el.nodes.innerHTML = S.doc.nodes.map(nodeHTML).join('');
+  }
+
+  function adaptiveWidth(n) {
+    const t = TYPES[n.type] || TYPES.scene;
+    const family=getComputedStyle(document.body).fontFamily;
+    let probe = adaptiveWidth.probe;
+    if (!probe || !probe.isConnected) {
+      probe = document.createElement('div');
+      probe.id = 'node-measurer';
+      probe.setAttribute('aria-hidden', 'true');
+      probe.style.cssText = 'position:fixed;left:-100000px;top:0;visibility:hidden;pointer-events:none;white-space:nowrap;width:auto;height:auto;';
+      const sample = document.createElement('span');
+      sample.style.cssText = 'display:inline-block;white-space:nowrap;position:static;';
+      probe.appendChild(sample);
+      document.body.appendChild(probe);
+      adaptiveWidth.probe = probe;
+      adaptiveWidth.cache = new Map();
+    }
+    const cache = adaptiveWidth.cache;
+    const width=(text, size, weight, spacing) => {
+      const key = size + '|' + weight + '|' + spacing + '|' + text;
+      if (cache.has(key)) return cache.get(key);
+      // 用真实 DOM 的字体和字形宽度测量，而不是容易选错中文字形的 canvas。
+      const sample = probe.firstElementChild;
+      sample.style.fontStyle = 'normal';
+      sample.style.fontWeight = String(weight);
+      sample.style.fontSize = size + 'px';
+      sample.style.fontFamily = family;
+      sample.style.lineHeight = 'normal';
+      sample.style.letterSpacing = spacing + 'px';
+      sample.textContent = text;
+      const measured = sample.getBoundingClientRect().width;
+      if (cache.size >= 4096) cache.clear();
+      cache.set(key, measured);
+      return measured;
+    };
+    // 这里测量的是最终会显示的文字：空标题不出现在卡片上，也不为它预留宽度。
+    const rawTitle = String(n.title || '').trim();
+    const titleW = rawTitle ? Math.min(300, Math.ceil(width(rawTitle, 12.5, 600, 0)) + 2) : 0;
+    const tagW = Math.ceil(width(t.label, 9.5, 400, 0)) + 14;
+    // 外框 2px；标题栏左右内边距 26px（固定节点为 22px）；图标之间间隔 7px。
+    const headItems = [17];
+    if (titleW) headItems.push(titleW);
+    if (n.fixed) headItems.push(14); // “◆”及它的 2px 左外边距
+    headItems.push(tagW);
+    const head = 2 + (n.fixed ? 22 : 26) + headItems.reduce((a, b) => a + b, 0) + 7 * (headItems.length - 1);
+    // 520px 是单项上限，不能拿它限制所有并排选项的总宽。极长文本在各自的列内换行。
+    const optionNeeds = t.multi ? outPorts(n).map(o => {
+      const option=n.type==='choice'?(n.options||[]).find(x=>x.id===o.port):null;
+      const effects=option?(option.effects||[]).map(effectText):[];
+      const condition=option?(option.conditions||[]).map(expressionText):n.type==='condition'?conditionExpressions(n).map(expressionText):[];
+      const adornments=effects.concat(condition);
+      const main=o.label || (n.type==='condition'?(o.port==='yes'?'是':'否'):'（未命名）');
+      if(option) {
+        const widest=list=>Math.max(0,...list.map(s=>Math.ceil(width(s,9.5,600,0))+20));
+        return Math.min(518,Math.max(72,58+widest(effects)+Math.max(width(main,12,400,0),widest(condition))));
+      }
+      if(n.type==='condition')return Math.max(86,Math.ceil(width(main,12,400,0))+74);
+      const badgeW=adornments.reduce((sum,s)=>sum+Math.ceil(width(s,9.5,500,0))+16,0)+Math.max(0,adornments.length-1)*4;
+      return Math.min(518,Math.max(72,Math.ceil(width(main,12,400,0))+58,badgeW+(condition.length?82:50)));
+    }) : [];
+    const options = !optionNeeds.length ? 0 : S.doc.vertical
+      ? optionNeeds.reduce((a, b) => a + b, 0) + 2 + (optionNeeds.length - 1)
+      : Math.max(...optionNeeds) + 2;
+    // 正文字号 12px、左右内边距 26px、外框 2px。长文在 320px 处换行。
+    const text = String(n.text || '').trim();
+    const bodyText = text ? Math.min(320, Math.ceil(width(text, 12, 400, 0))) + 30 : 0;
+    const speaker = String(n.speaker || '').trim();
+    const bodySpeaker = speaker ? Math.ceil(width(speaker, 10.5, 600, 0.3)) + 14 + 30 : 0;
+    const base=Math.ceil(Math.max(options, Math.min(520, Math.max(84, head, bodyText, bodySpeaker))));
+    if(n.type!=='ending'||!n.effects?.length)return base;
+    const chip=Math.max(...n.effects.map(f=>Math.ceil(width(effectText(f),9.5,600,0))))+16;
+    return S.doc.vertical?Math.max(base,chip+28):base+chip+14;
+  }
+
+  function nodeEl(id) {
+    return el.nodes.querySelector('.node[data-id="' + id.replace(/"/g, '\\"') + '"]');
+  }
+
+  /* ============================ 渲染 · 连线 ============================ */
+
+  function portCenter(n, card, pe) {
+    let x = n.x + pe.offsetWidth / 2, y = n.y + pe.offsetHeight / 2;
+    for (let item = pe; item && item !== card; item = item.offsetParent) {
+      const parent = item.offsetParent;
+      x += item.offsetLeft + (parent ? parent.clientLeft : 0);
+      y += item.offsetTop + (parent ? parent.clientTop : 0);
+    }
+    return {x, y};
+  }
+
+  function portPos(nodeId, port) {
+    const n = nodeById(nodeId), card = nodeEl(nodeId);
+    if (!n || !card) return null;
+    const pe = Array.from(card.querySelectorAll('.port.out')).find(p => p.dataset.port === port);
+    return pe ? portCenter(n, card, pe) : null;
+  }
+
+  function bendDistance(a, b) {
+    const dx = b.x - a.x;
+    return dx > 0 ? dx * 0.45 : 44;
+  }
+
+  function curveControls(a, b) {
+    const dx = bendDistance(a, b);
+    return [a, { x: a.x + dx, y: a.y }, { x: b.x - dx, y: b.y }, b];
+  }
+
+  function curve(a, b) {
+    const controls = curveControls(a, b);
+    return 'M ' + a.x + ' ' + a.y +
+      ' C ' + controls[1].x + ' ' + controls[1].y + ', ' + controls[2].x + ' ' + controls[2].y +
+      ', ' + b.x + ' ' + b.y;
+  }
+
+  function curveMid(a, b, t) {
+    t = t == null ? 0.5 : t;
+    const controls = curveControls(a, b), p1 = controls[1], p2 = controls[2];
+    const u = 1 - t;
+    return {
+      x: u * u * u * a.x + 3 * u * u * t * p1.x + 3 * u * t * t * p2.x + t * t * t * b.x,
+      y: u * u * u * a.y + 3 * u * u * t * p1.y + 3 * u * t * t * p2.y + t * t * t * b.y
+    };
+  }
+
+  // 所有转角都保留一段直线，保证拖线命中区域和导出箭头沿同一方向进入端口。
+  function roundedPath(points) {
+    const point = p => p.x + ' ' + p.y;
+    let d = 'M ' + point(points[0]);
+    for (let i = 1; i + 1 < points.length; i++) {
+      const p = points[i], prev = points[i - 1], next = points[i + 1];
+      const r = Math.min(9, Math.hypot(prev.x - p.x, prev.y - p.y) / 2,
+        Math.hypot(next.x - p.x, next.y - p.y) / 2);
+      const toward = q => point({ x: p.x + Math.sign(q.x - p.x) * r, y: p.y + Math.sign(q.y - p.y) * r });
+      d += ' L ' + toward(prev) + ' Q ' + point(p) + ' ' + toward(next);
+    }
+    return d + ' L ' + point(points[points.length - 1]);
+  }
+
+  // 在世界坐标（横版 x 向右，竖版交换坐标轴使 x 向下）中布线。
+  // 端口朝向固定。普通连线优先直达；绕行按障碍选择走廊，共同目标的绕线优先同侧。
+  // 路线只是显示结果，不写入剧本；缩放只改变父层 transform，不重算这些坐标。
+  function planEdgeRoutes(boxes, links) {
+    const byId = new Map(boxes.map(box => [box.id, box]));
+    const routes = [], pending = [], verticalRails = [];
+    const RAIL_STEP = 5, RAIL_CLEAR = 4, BUNDLE_CLEAR = 24, OUTER = 48;
+    const overlap = (lo, hi, a, b) => lo < b && hi > a;
+    // 只有同一个节点的多个出口通向同一目标时才共轨；跨层汇入仍保持各自的通道。
+    const pairKey = e => JSON.stringify([e.from, e.to]);
+    const siblings = new Map(), directBends = new Map(), sourcesByTarget = new Map();
+    if (S.doc.elbow) for (const link of links) {
+      if (!sourcesByTarget.has(link.e.to)) sourcesByTarget.set(link.e.to,new Set());
+      sourcesByTarget.get(link.e.to).add(link.e.from);
+      const key = pairKey(link.e);
+      if (!siblings.has(key)) siblings.set(key, []);
+      siblings.get(key).push(link);
+    }
+    function insideBoxes(p, q, boxesToCheck, clearance = 2) {
+      const x1 = Math.min(p.x, q.x) - clearance, x2 = Math.max(p.x, q.x) + clearance;
+      const y1 = Math.min(p.y, q.y) - clearance, y2 = Math.max(p.y, q.y) + clearance;
+      return boxesToCheck.some(r => overlap(x1, x2, r.x, r.x + r.w) && overlap(y1, y2, r.y, r.y + r.h));
+    }
+    function orthoClear(points, e, clearance = 2) {
+      const obstacles = boxes.filter(r => r.id !== e.from && r.id !== e.to);
+      for (let i = 1; i < points.length; i++) {
+        const p = points[i - 1], q = points[i];
+        // 只允许水平或竖直段；共线后意外斜线属于布线错误。
+        if (Math.abs(p.x - q.x) > 0.01 && Math.abs(p.y - q.y) > 0.01) return false;
+        if (insideBoxes(p, q, obstacles, clearance)) return false;
+      }
+      return true;
+    }
+    const blocksRail = (v, x, lo, hi) => Math.abs(v.x - x) < RAIL_STEP - 0.01 && lo < v.y2 + 1 && hi > v.y1 - 1;
+    function railFree(x, lo, hi) {
+      return !verticalRails.some(v => blocksRail(v, x, lo, hi));
+    }
+    // 正交路径只计算真正穿过的交点和重合段；端点相接不算交叉。
+    const between = (v,a,b) => v > Math.min(a,b) && v < Math.max(a,b);
+    function conflicts(p,q) {
+      let hits=0;
+      for(let i=1;i<p.length;i++) for(let j=1;j<q.length;j++) {
+        const a=p[i-1], b=p[i], c=q[j-1], d=q[j];
+        const pv=Math.abs(a.x-b.x)<.01, qv=Math.abs(c.x-d.x)<.01;
+        if(pv===qv) {
+          const fixed=pv?'x':'y', along=pv?'y':'x';
+          if(Math.abs(a[fixed]-c[fixed])<.01 && overlap(Math.min(a[along],b[along]), Math.max(a[along],b[along]),
+            Math.min(c[along],d[along]), Math.max(c[along],d[along]))) hits++;
+        } else if(pv ? between(a.x,c.x,d.x) && between(c.y,a.y,b.y)
+                     : between(c.x,a.x,b.x) && between(a.y,c.y,d.y)) hits++;
+      }
+      return hits;
+    }
+    const directPoints = ({a,b}, x) => [a, {x,y:a.y}, {x,y:b.y}, b];
+    const directRail = ({a,b}, x) => ({x, y1:Math.min(a.y,b.y), y2:Math.max(a.y,b.y)});
+    function directBend(bundle, x, rails, skipOccupied = false) {
+      // 不同高度的卡片没有共同的步进原点。紧贴挡路轨道的可用边界，别跳过窄缝。
+      for (;;) {
+        if (bundle.some(r => x <= r.a.x+10 || x >= r.b.x-10)) return null;
+        const blocker = rails.find(v => bundle.some(({a,b}) => blocksRail(v, x, Math.min(a.y,b.y), Math.max(a.y,b.y))));
+        if (!blocker) return bundle.every(r => orthoClear(directPoints(r,x), r.e, BUNDLE_CLEAR)) ? x : null;
+        if (!skipOccupied) return null;
+        x = blocker.x + RAIL_STEP;
+      }
+    }
+    function cubicClear(a, b, e) {
+      const c = curveControls(a, b);
+      const obstacles = boxes.filter(r => r.id !== e.from && r.id !== e.to);
+      let prev = a;
+      for (let k = 1; k <= 28; k++) {
+        const t = k / 28, u = 1 - t;
+        const p = {
+          x: u*u*u*a.x + 3*u*u*t*c[1].x + 3*u*t*t*c[2].x + t*t*t*b.x,
+          y: u*u*u*a.y + 3*u*u*t*c[1].y + 3*u*t*t*c[2].y + t*t*t*b.y
+        };
+        if (insideBoxes(prev, p, obstacles)) return false;
+        prev = p;
+      }
+      return true;
+    }
+    for (const link of links) {
+      const { e, a, b } = link;
+      const target = byId.get(e.to);
+      const back = b.x <= a.x;
+      const route = {
+        e, a, b, back, inputSide: 'left', kind: 'cubic',
+        label: (e.label || '').trim(),
+        points: curveControls(a, b), mid: curveMid(a, b, 0.5)
+      };
+      routes.push(route);
+      if (back || target.type === 'start' || (!S.doc.elbow && !cubicClear(a, b, e))) {
+        // 先排直连，再让需要绕行的线避开已占用的轨道。
+        pending.push(route);
+        continue;
+      }
+      route.d = curve(a, b);
+      if (S.doc.elbow) {
+        // 先为同源同目标的各出口一起找折点，检查每个出口到共同轨道的路都没有被卡片挡住。
+        const key = pairKey(e), group = siblings.get(key);
+        if (!directBends.has(key)) {
+          const base = (Math.max(...group.map(l => l.a.x)) + b.x) / 2;
+          let x = [0,5,-5,10,-10,15,-15,20,-20,25,-25,30,-30,35,-35]
+            .map(delta => base + delta).find(x => directBend(group, x, verticalRails) != null);
+          // Keep long multi-source joins together for the shared detour planner.
+          if (x == null && sourcesByTarget.get(e.to).size < 3) {
+            // A wide card in the source column can push the free strip far from the midpoint.
+            const candidates = new Set();
+            for (const box of boxes) {
+              candidates.add(box.x - BUNDLE_CLEAR);
+              candidates.add(box.x + box.w + BUNDLE_CLEAR);
+            }
+            for (const rail of verticalRails) {
+              candidates.add(rail.x - RAIL_STEP);
+              candidates.add(rail.x + RAIL_STEP);
+            }
+            x = [...candidates].sort((p,q) => Math.abs(p-base)-Math.abs(q-base))
+              .find(pos => directBend(group,pos,verticalRails) != null);
+          }
+          directBends.set(key, x);
+          // 边的保存顺序可以交错，一次占完同组每个出口的区间。
+          if (x != null) for (const l of group) verticalRails.push(directRail(l, x));
+        }
+        const x = directBends.get(key);
+        if (x != null) {
+          route.kind = 'orthogonal';
+          route.points = directPoints(link, x);
+          route.mid = { x, y: (a.y + b.y) / 2 };
+        } else {
+          delete route.d;
+          pending.push(route);
+        }
+      }
+    }
+    // 不同目标的同源出口独立错开；正序和反序都试算，选短且少交叉的一侧。
+    const direct = routes.filter(r => r.kind === 'orthogonal');
+    function staggerBranches(returns = []) {
+      const returnRails = verticalRails.slice(direct.length);
+      const bySource=new Map();
+      for(const r of direct){
+        if(!bySource.has(r.e.from))bySource.set(r.e.from,[]);
+        bySource.get(r.e.from).push(r);
+      }
+      for(const group of bySource.values()){
+        if (returns.length) {
+          // 回线贴着卡片已无处可退时，让穿过去又穿回来的普通折线主动让路。
+          if (!group.some(r => returns.some(s => conflicts(r.points, s.points) > 1))) continue;
+        } else if (group.length < 2) continue;
+        // 一个目标只占一个折轨，但该束的每个端口都参与碰撞检查。
+        const bundles=new Map();
+        for(const r of group.sort((p,q)=>p.a.y-q.a.y||p.b.y-q.b.y)){
+          if(!bundles.has(r.e.to))bundles.set(r.e.to,[]);
+          bundles.get(r.e.to).push(r);
+        }
+        const ordered=[...bundles.values()];
+        if(ordered.length<2 && !returns.length)continue;
+        const occupied=direct.filter(r=>r.e.from!==group[0].e.from);
+        // 只释放本组的旧折轨。其他来源按最新位置避让，不能为减少交叉而叠线。
+        const occupiedRails=occupied.map(r=>directRail(r,r.points[1].x)).concat(returnRails);
+        const obstacles=occupied.concat(returns);
+        function score(items){
+          let count=0,length=0,inversions=0;
+          for(let i=0;i<items.length;i++){
+            const {r,x}=items[i];
+            const points=directPoints(r,x);
+            length+=Math.abs(x-r.a.x)+Math.abs(r.b.x-x);
+            for(let j=0;j<i;j++){
+              const {r:s,x:z}=items[j];
+              if(s.e.to!==r.e.to){
+                count+=conflicts(points,directPoints(s,z));
+                if((r.b.y-s.b.y)*(x-z)<-0.01)inversions++;
+              }
+            }
+            for(const s of obstacles){
+              count+=conflicts(points,s.points);
+            }
+          }
+          return count*100000000+inversions*100000+length;
+        }
+        const left=Math.max(...group.map(r=>r.a.x)),right=Math.min(...group.map(r=>r.b.x));
+        const span=(ordered.length-1)*RAIL_STEP;
+        const base=(left+right-span)/2;
+        let best=null, lowest=score(group.map(r=>({r,x:r.points[1].x}))), bestSpan=returns.length?0:Infinity;
+        const orders=[ordered,ordered.slice().reverse()];
+        // 同时向两侧展开时，从两端向中间收拢也可能比单向排列少交叉。
+        const up=ordered.filter(bundle=>bundle[0].b.y<bundle[0].a.y);
+        if(up.length&&up.length<ordered.length)orders.push(up.concat(ordered.filter(b=>!up.includes(b)).reverse()));
+        const shifts=new Set([0,5,-5,10,-10,15,-15,20,-20,25,-25,30,-30,35,-35]);
+        // A return can turn outside the midpoint search window. Try either side of its fold.
+        for(const s of returns) if(group.some(r=>conflicts(r.points,s.points)>1)) {
+          for(const x of [s.points[1].x,s.points.at(-2).x]) {
+            shifts.add(x+RAIL_STEP-base);
+            shifts.add(x-RAIL_STEP-span-base);
+          }
+        }
+        for(const shift of shifts){
+          for(const sequence of orders){
+            // 若中间一轨被别的来源占用，整束跳过该轨，不打乱其余出口的先后。
+            const items=[];
+            let x=base+shift;
+            for(const bundle of sequence){
+              x=directBend(bundle,x,occupiedRails,true);
+              if(x==null)break;
+              for(const r of bundle)items.push({r,x});
+              x+=RAIL_STEP;
+            }
+            if(items.length!==group.length)continue;
+            const cost=score(items);
+            const width=items[items.length-1].x-items[0].x;
+            if(Number.isFinite(cost)&&(cost<lowest||(cost===lowest&&width<bestSpan))){best=items;lowest=cost;bestSpan=width;}
+          }
+        }
+        if(best)for(const {r,x} of best){
+          r.points=directPoints(r,x);r.mid={x,y:(r.a.y+r.b.y)/2};
+        }
+      }
+      // 绕行线必须避开最终折轨，而不是试排前的占位。
+      verticalRails.length=0;
+      for(const r of direct)verticalRails.push(directRail(r,r.points[1].x));
+      for(const rail of returnRails)verticalRails.push(rail);
+    }
+    if (S.doc.elbow) staggerBranches();
+    if (!pending.length) return routes;
+
+    const horizontalRails = [];
+    const minY = Math.min(...boxes.map(box => box.y));
+    const maxY = Math.max(...boxes.map(box => box.y + box.h));
+    const horizontalFree = (y, x1, x2) => !horizontalRails.some(v =>
+      Math.abs(v.y - y) < RAIL_STEP - 0.01 && overlap(x1, x2, v.x1 - 1, v.x2 + 1));
+    const distance = r => Math.abs(r.b.x - r.a.x) + Math.abs(r.b.y - r.a.y);
+    const groups = new Map(), unlocks = [];
+    for (const r of pending.sort((p, q) => distance(p) - distance(q))) {
+      if (byId.get(r.e.to).type === 'start') {
+        unlocks.push(r);
+      }
+      else {
+        if (!groups.has(r.e.to)) groups.set(r.e.to, []);
+        groups.get(r.e.to).push(r);
+      }
+    }
+
+    // 走廊在统一坐标中是横线。计算两端能到达它的折点；不能为绕开竖轨而让端口的第一段穿卡。
+    function routeToLane(r, y, reserve, mates = [], bundled = false, limits = {}) {
+      const { a, b, e } = r;
+      const span = p => [Math.min(p.y, y), Math.max(p.y, y)];
+      function findRail(p, dir, end, own, reject) {
+        const [lo, hi] = span(p);
+        const crossing = boxes.filter(box => overlap(lo - 2, hi + 2, box.y, box.y + box.h));
+        const clearance=bundled?BUNDLE_CLEAR:RAIL_CLEAR;
+        const card=byId.get(own);
+        let x = bundled ? (dir>0?card.x+card.w+clearance:card.x-clearance) : p.x + dir * 12;
+        if (dir > 0 && limits.exit != null) x = Math.max(x, limits.exit);
+        if (dir < 0 && limits.entry != null) x = Math.min(x, limits.entry);
+        for (let step = 0; step <= crossing.length + 2 * verticalRails.length + 8; step++) {
+          const hit = crossing.find(box => x > box.x - clearance && x < box.x + box.w + clearance);
+          if (hit) {
+            x = dir > 0 ? hit.x + hit.w + clearance : hit.x - clearance;
+            continue;
+          }
+          if (insideBoxes(p, {x, y:p.y}, crossing.filter(box => box.id !== own))) return null;
+          const blocker = reserve && verticalRails.find(v => blocksRail(v, x, lo, hi));
+          if (!blocker && !reject(x)) return x;
+          x = (blocker ? blocker.x : x) + dir * RAIL_STEP;
+          // 相邻轨道尽量维持在当地，遇到卡片时仍可跨至下一个空隙。
+          if (!bundled && Math.abs(x - p.x) > Math.abs(end.x - p.x) + OUTER + 2 * RAIL_STEP && step > crossing.length) break;
+        }
+        return null;
+      }
+      const xA = findRail(a, 1, b, e.from, x => mates.some(m => {
+        const [lo,hi] = span(m.a);
+        const p = {x,y:m.a.y}, q = {x,y};
+        return x <= m.a.x+10 || insideBoxes(p,q,boxes.filter(box=>box.id!==m.e.from&&box.id!==m.e.to)) ||
+          !orthoClear([m.a,p,q],m.e) || (reserve && !railFree(x,lo,hi));
+      }));
+      if (xA == null) return null;
+      const [aLo,aHi] = span(a), [bLo,bHi] = span(b);
+      const xB = findRail(b, -1, a, e.to, x => Math.abs(x - xA) < RAIL_STEP &&
+        [a,...mates.map(m=>m.a)].some(p => {
+          const [lo,hi] = span(p);
+          return overlap(lo-1,hi+1,bLo,bHi);
+        }));
+      if (xB == null || xA <= a.x+10 || xB >= b.x-10) return null;
+      const x1 = Math.min(xA, xB), x2 = Math.max(xA, xB);
+      if (reserve && !horizontalFree(y, x1, x2)) return null;
+      const points = [a, {x:xA,y:a.y}, {x:xA,y}, {x:xB,y}, {x:xB,y:b.y}, b];
+      if (!orthoClear(points, e) || insideBoxes(points[2], points[3], boxes)) return null;
+      const cost = (xA-a.x) + (b.x-xB) + x2-x1 + (aHi-aLo) + (bHi-bLo);
+      return { points, cost, y, x1, x2, rails: [{x:xA,y1:aLo,y2:aHi}, {x:xB,y1:bLo,y2:bHi}] };
+    }
+    function lanesFor(r, side) {
+      const {a, b} = r;
+      const low = Math.min(a.y,b.y), high = Math.max(a.y,b.y);
+      const edge = side < 0 ? low : high;
+      const x1 = Math.min(a.x,b.x) - 16, x2 = Math.max(a.x,b.x) + 16;
+      const axes = [edge + side*14];
+      for (const box of boxes) {
+        if (!overlap(x1,x2,box.x,box.x+box.w)) continue;
+        const y = (side < 0 ? box.y : box.y+box.h) + side*10;
+        if (side*(y-edge) >= 10) axes.push(y);
+      }
+      // 在相邻已用通道的外侧续排，不让每条回线都绕出画布。
+      for (const v of horizontalRails) {
+        const y = v.y + side*RAIL_STEP;
+        if (side*(y-edge) >= 10 && overlap(x1,x2,v.x1,v.x2)) axes.push(y);
+      }
+      axes.push((side < 0 ? minY : maxY) + side*OUTER);
+      return [...new Set(axes)].sort((p,q) => side*(p-q));
+    }
+    function pick(r, lanes, reserve = true, mates = []) {
+      let best = null;
+      for (const y of lanes) {
+        const minCost = Math.abs(r.b.x-r.a.x) + Math.abs(r.a.y-y) + Math.abs(r.b.y-y);
+        if (best && minCost >= best.cost) continue;
+        const layout = routeToLane(r, y, reserve, mates);
+        if (layout && (!best || layout.cost < best.cost)) best = layout;
+      }
+      return best;
+    }
+    function place(r, route) {
+      r.points = route.points;
+      r.kind = 'orthogonal';
+      r.d = roundedPath(r.points);
+      r.mid = {x:(route.x1+route.x2)/2, y:route.y};
+      verticalRails.push(...route.rails);
+      horizontalRails.push({y:route.y,x1:route.x1,x2:route.x2});
+    }
+
+    // 与整理使用相同的周目边界：断开所有指向起点的连线，找出两侧各自的节点块。
+    const neighbors = new Map(boxes.map(box => [box.id, []]));
+    if (unlocks.length) for (const {e} of links) {
+      if (byId.get(e.to).type === 'start') continue;
+      neighbors.get(e.from).push(e.to);
+      neighbors.get(e.to).push(e.from);
+    }
+    const blocks = new Map();
+    function blockFor(id) {
+      if (blocks.has(id)) return blocks.get(id);
+      const block = {lo:Infinity,hi:-Infinity};
+      const ids = new Set([id]);
+      for (const key of ids) {
+        const box = byId.get(key);
+        block.lo = Math.min(block.lo, box.y);
+        block.hi = Math.max(block.hi, box.y+box.h);
+        blocks.set(key, block);
+        for (const next of neighbors.get(key)) ids.add(next);
+      }
+      return block;
+    }
+    function finish(r, preferred) {
+      if (preferred) { place(r, preferred); return; }
+      const near = lanesFor(r,-1), far = lanesFor(r,1);
+      const path = pick(r, near.concat(far)) || pick(r, near.concat(far), false);
+      if (path) { place(r, path); return; }
+      // 手摆重叠有时会封住端口；仍保留可选中的直角线以及正确的端口朝向。
+      const {a,b} = r;
+      const y = a.y+b.y < minY+maxY ? minY-OUTER : maxY+OUTER;
+      place(r, {y, x1:Math.min(a.x+12,b.x-12), x2:Math.max(a.x+12,b.x-12), rails:[],
+        points:[a,{x:a.x+12,y:a.y},{x:a.x+12,y},{x:b.x-12,y},{x:b.x-12,y:b.y},b]});
+    }
+    function routeGroups(list, byTarget = false) {
+      if (!S.doc.elbow) return list.map(r=>[r]);
+      const pairs = new Map();
+      for (const r of list) {
+        const key = byTarget ? r.e.to : pairKey(r.e);
+        if (!pairs.has(key)) pairs.set(key, []);
+        pairs.get(key).push(r);
+      }
+      return pairs.values();
+    }
+    function finishGroup([r,...mates], lanes) {
+      let shared = pick(r, lanes, true, mates);
+      if (!shared && mates.length) {
+        const other = lanesFor(r,-1).concat(lanesFor(r,1));
+        shared = pick(r, lanes, false, mates) || pick(r, other, true, mates) || pick(r, other, false, mates);
+      }
+      finish(r, shared || pick(r,lanes,false));
+      for (const m of mates) {
+        if (!shared) { finish(m, pick(m,lanes) || pick(m,lanes,false)); continue; }
+        const x = shared.points[1].x, y = shared.y;
+        const points = [m.a,{x,y:m.a.y},...shared.points.slice(2)];
+        place(m,{...shared,points,rails:[{x,y1:Math.min(m.a.y,y),y2:Math.max(m.a.y,y)}]});
+      }
+      // 同轨回线有多条备注时，分别靠近各自出口，避免文字叠在同一处。
+      if (shared && mates.length) {
+        const noted = [r,...mates].filter(m=>m.label);
+        if (noted.length > 1) for (const m of noted) m.mid = {...m.points[1]};
+      }
+    }
+    const returnGroups = new Map();
+    for(const r of unlocks){
+      const source=byId.get(r.e.from),target=byId.get(r.e.to);
+      if(source?.type!=='ending'||target?.type!=='start')continue;
+      if(!returnGroups.has(r.e.to))returnGroups.set(r.e.to,[]);
+      returnGroups.get(r.e.to).push(r);
+    }
+    for (const [targetId, list] of returnGroups) {
+      if (list.length < 3) continue;
+      const {b} = list[0];
+      const left = Math.min(...boxes.map(box => box.x)) - BUNDLE_CLEAR;
+      // 起点前还有别的卡片时，入口从起点附近找，不强行穿过整张图。
+      const entry = insideBoxes({x:left,y:b.y}, b, boxes.filter(c => c.id !== targetId)) ? undefined : left;
+      const existing = routes.filter(r => r.kind === 'orthogonal');
+      function bundle(side) {
+        // 一格是下限。外侧有别组回线时继续向外找，所有支线一起试排，选好后才占轨。
+        let y = (side < 0 ? minY : maxY) + side * BUNDLE_CLEAR;
+        while (!horizontalFree(y, -Infinity, Infinity)) y += side * RAIL_STEP;
+        const plans = [], folds = new Set();
+        let cost = 0;
+        // 长支线先选折点，短支线可在同一位置汇入，不能贴着它再画一条。
+        const ordered = list.slice().sort((p,q) => side*(p.a.y-q.a.y) || p.a.x-q.a.x);
+        for (const r of ordered) {
+          const pathAt = exit => routeToLane(r, y, true, [], true, {entry, exit});
+          const first = pathAt();
+          if (!first) return null;
+          const lo = Math.min(r.a.y, y), hi = Math.max(r.a.y, y);
+          const start = first.points[1].x, candidates = new Set([start]);
+          for (const x of folds) {
+            if (x >= start) candidates.add(x);
+            if (x + RAIL_STEP > start) candidates.add(x + RAIL_STEP);
+          }
+          // 越过普通线的折点才可能减少交叉，直接试它的空闲边界，不逐像素搜索。
+          for (const v of verticalRails) {
+            if (v.x > start && overlap(lo, hi, v.y1, v.y2)) candidates.add(v.x + RAIL_STEP);
+          }
+          let best = null, lowest = Infinity;
+          for (const x of [...candidates].sort((a,b) => a-b)) {
+            if (first.cost + 2*Math.max(0,x-first.x2) >= lowest) break;
+            const route = x === start ? first : pathAt(x);
+            if (!route) continue;
+            const fold = route.points[1].x;
+            if ([...folds].some(f => f !== fold && Math.abs(f-fold) < RAIL_STEP-.01)) continue;
+            const hits = existing.reduce((sum,s) => sum + conflicts(route.points, s.points), 0);
+            const score = route.cost + 4*BUNDLE_CLEAR*hits;
+            if (score < lowest) { best = route; lowest = score; }
+          }
+          if (!best) return null;
+          folds.add(best.points[1].x);
+          plans.push({r, route:best});
+          cost += lowest;
+        }
+        return {cost,plans};
+      }
+      const best = [bundle(-1), bundle(1)].filter(Boolean).sort((a,b) => a.cost-b.cost)[0];
+      if (!best) { for (const r of list) finish(r); continue; }
+      for(const {r,route} of best.plans){
+        place(r,route);
+        r.mid={x:route.points[1].x,y:(r.a.y+route.y)/2};
+      }
+    }
+    const mergedReturns = unlocks.filter(r => r.kind === 'orthogonal');
+    if (S.doc.elbow && mergedReturns.length) staggerBranches(mergedReturns);
+    for (const pair of routeGroups(unlocks.filter(r=>!r.d),true)) {
+
+      const [r]=pair, from=blockFor(r.e.from), to=blockFor(r.e.to);
+      const lo=Math.min(from.hi,to.hi)+10, hi=Math.max(from.lo,to.lo)-10, lanes=[];
+      if(lo<=hi){
+        const mid=(lo+hi)/2;lanes.push(mid,(lo+mid)/2,(hi+mid)/2,lo,hi);
+        for(const box of boxes)for(const y of [box.y-10,box.y+box.h+10])if(y>=lo&&y<=hi)lanes.push(y);
+        for(const v of horizontalRails)for(const y of [v.y-RAIL_STEP,v.y+RAIL_STEP])if(y>=lo&&y<=hi)lanes.push(y);
+      }
+      finishGroup(pair,lanes);
+    }
+    for (const group of groups.values()) {
+      // 汇线一起选侧：先比较可走的线数，再比较两侧总长度。
+      // 两条路同样长时，走靠近目标的一侧，避免连接线在结局换边后仍留在原侧。
+      const ranks = [-1,1].map(side => {
+        const paths = group.map(r => pick(r, lanesFor(r,side), false)).filter(Boolean);
+        return {side, count:paths.length, cost:paths.reduce((total,p) => total+p.cost,0),
+          approach:group.reduce((sum,r) => sum + side*(r.b.y-r.a.y),0)};
+      }).sort((a,b) => b.count-a.count || a.cost-b.cost || b.approach-a.approach);
+      const side = ranks[0].side;
+      // 不同来源的前向绕线共享长段和入口；短直连不必绕远。
+      const forward=group.filter(r=>!r.back);
+      if(new Set(forward.map(r=>r.e.from)).size>=3){
+        // 支线和公共段都按节点边框留一格，横竖布局共用同一规则。
+        const lanes=new Set(boxes.map(c=>side<0?c.y-BUNDLE_CLEAR:c.y+c.h+BUNDLE_CLEAR));
+        const limit=Math.max(...forward.map(r=>side*r.a.y),side*forward[0].b.y)+BUNDLE_CLEAR;
+        for(const y of [...lanes].filter(y=>side*y>=limit).sort((a,b)=>side*(a-b))){
+          const paths=forward.map(r=>routeToLane(r,y,true,[],true));
+          if(paths.some(p=>!p||p.points[1].x>=p.points[3].x||p.points[3].x!==paths[0].points[3].x))continue;
+          const start=Math.min(...paths.map(p=>p.x1));
+          if(boxes.some(c=>overlap(start,paths[0].x2,c.x,c.x+c.w)&&y>c.y-BUNDLE_CLEAR&&y<c.y+c.h+BUNDLE_CLEAR))continue;
+          forward.forEach((r,i)=>{
+            place(r,paths[i]);
+            r.mid={...r.points[1]};
+          });
+          break;
+        }
+      }
+      for (const pair of routeGroups(group.filter(r=>!r.d))) finishGroup(pair, [...new Set(pair.flatMap(r=>lanesFor(r,side)))]);
+    }
+    return routes;
+  }
+
+  function edgeRoutes() {
+    const nodes = new Map(S.doc.nodes.map(n => [n.id, n]));
+    const boxes = [], ports = new Map(), links = [];
+    for (const card of el.nodes.children) {
+      const n = nodes.get(card.dataset.id);
+      if (!n) continue;
+      boxes.push({ id: n.id, type:n.type, x: n.x, y: n.y, w: card.offsetWidth, h: card.offsetHeight });
+      const ends = { out: new Map() };
+      for (const pe of card.querySelectorAll('.port')) {
+        const center = portCenter(n, card, pe);
+        if (pe.classList.contains('in')) ends.input = center;
+        else ends.out.set(pe.dataset.port, center);
+      }
+      ports.set(n.id, ends);
+    }
+    for (const e of S.doc.edges) {
+      const from = ports.get(e.from), to = ports.get(e.to);
+      const a = from && from.out.get(e.fromPort), b = to && to.input;
+      if (a && b) links.push({ e, a, b });
+    }
+    if (S.doc.vertical) {
+      boxes.forEach(r => { [r.x,r.y,r.w,r.h] = [r.y,r.x,r.h,r.w]; });
+      links.forEach(l => { l.a = swapXY(l.a); l.b = swapXY(l.b); });
+    }
+    const routes = planEdgeRoutes(boxes, links);
+    if (S.doc.vertical || S.doc.elbow) for (const r of routes) {
+      if (S.doc.vertical) {
+        r.points = r.points.map(swapXY);
+        r.a = swapXY(r.a); r.b = swapXY(r.b); r.mid = swapXY(r.mid);
+      }
+      r.d = S.doc.elbow ? poly(r.points) : r.kind === 'cubic' ? cubic(r.points) : roundedPath(r.points);
+    }
+    return routes;
+  }
+
+  function swapXY(p) { return {x:p.y,y:p.x}; }
+  function corners(a,b,offset) {
+    const x = (a.x+b.x)/2 + (offset || 0);
+    return [a,{x,y:a.y},{x,y:b.y},b];
+  }
+  function poly(points) { return 'M '+points.map(p=>p.x+' '+p.y).join(' L '); }
+  function cubic(points) { return poly(points).replace(' L ',' C ').replaceAll(' L ',' '); }
+  function previewPath(a,b) {
+    if (S.doc.vertical) { a=swapXY(a); b=swapXY(b); }
+    let ps = S.doc.elbow ? corners(a,b) : curveControls(a,b);
+    if (S.doc.vertical) ps=ps.map(swapXY);
+    return S.doc.elbow ? poly(ps) : cubic(ps);
+  }
+
+  function renderEdges() {
+    if (!el.edgeLayer) return;
+    const parts = [];
+    const routeList = edgeRoutes();
+    for (const { e, d, mid: m, back, label } of routeList) {
+      const routedD = d;
+      const isSel = S.selEdgeId === e.id;
+      const marker = isSel ? 'arrow-sel' : back ? 'arrow-back' : 'arrow';
+      parts.push('<path class="edge' + (back ? ' return-edge' : '') + (isSel ? ' sel' : '') + '" d="' + routedD + '" marker-end="url(#' + marker + ')"></path>');
+      if (label) {
+        parts.push('<text class="edge-label' + (back ? ' return-label' : '') + '" x="' + m.x.toFixed(1) + '" y="' + (m.y - 7).toFixed(1) + '" text-anchor="middle">' + esc(label) + '</text>');
+      }
+      parts.push('<path class="edge-hit" data-edge="' + esc(e.id) + '" d="' + routedD + '"></path>');
+    }
+    el.edgeLayer.innerHTML = parts.join('');
+  }
+
+  let edgeRaf = 0;
+  function scheduleEdges() {
+    if (edgeRaf) return;
+    edgeRaf = requestAnimationFrame(function () {
+      edgeRaf = 0;
+      renderEdges();
+    });
+  }
+
+  /* ============================ 渲染 · 检查器 ============================ */
+
+  function field(label, inner) {
+    return '<div class="field"><label>' + label + '</label>' + inner + '</div>';
+  }
+
+  function inputHTML(prop, value, placeholder) {
+    return '<input type="text" data-prop="' + prop + '" value="' + esc(value || '') + '" placeholder="' + esc(placeholder || '') + '">';
+  }
+
+  function textareaHTML(prop, value, placeholder, rows) {
+    return '<textarea data-prop="' + prop + '" rows="' + (rows || 3) + '" placeholder="' + esc(placeholder || '') + '">' + esc(value || '') + '</textarea>';
+  }
+
+  function renderInspector() {
+    if (!el.inspector) return;
+    const box = el.inspector;
+    const node = singleNode();
+    const edge = S.selEdgeId ? edgeById(S.selEdgeId) : null;
+
+    if (S.sel.size > 1) {
+      box.innerHTML = inspectorMulti();
+      const toggle = box.querySelector('[data-act="toggle-fixed"]');
+      toggle.indeterminate = !toggle.checked && !!box.querySelector('.fixed-chip-mark');
+    } else if (node) {
+      const opened=new Set(Array.from(box.querySelectorAll('.opt-rules[open]'),d=>d.dataset.rule));
+      box.innerHTML = inspectorNode(node);
+      box.querySelectorAll('.opt-rules').forEach(d=>{d.open=opened.has(d.dataset.rule);});
+    } else if (edge) {
+      box.innerHTML = inspectorEdge(edge);
+    } else {
+      box.innerHTML = inspectorDoc();
+    }
+    box.insertAdjacentHTML('beforeend', inspectorVariables());
+    box.querySelectorAll('[data-effect-var]').forEach(target=>onInspectorChange({target}));
+  }
+
+  function expressionHTML(expr) {
+    const vars=S.doc.variables || [];
+    if(!vars.length) return '<div class="tip">先在全局变量中添加变量，再设置条件。</div>';
+    const selected=vars.find(v=>v.id===(expr&&expr.varId)) || vars[0];
+    const value=expr || {varId:selected.id,op:'==',value:selected.type==='boolean'?true:0};
+    const ops=selected.type==='boolean' ? [['==','等于'],['!=','不等于']] : [['==','等于'],['!=','不等于'],['>','大于'],['>=','大于等于'],['<','小于'],['<=','小于等于']];
+    return '<div class="expr-row"><select data-expr="varId">'+vars.map(v=>'<option value="'+esc(v.id)+'"'+(v.id===value.varId?' selected':'')+'>'+esc(v.name)+'</option>').join('')+'</select>'+ 
+      '<select data-expr="op">'+ops.map(o=>'<option value="'+o[0]+'"'+(o[0]===value.op?' selected':'')+'>'+o[1]+'</option>').join('')+'</select>'+ 
+      (selected.type==='boolean' ? '<select data-expr="value"><option value="true"'+(value.value===true?' selected':'')+'>是</option><option value="false"'+(value.value===false?' selected':'')+'>否</option></select>' : '<input type="number" step="1" data-expr="value" value="'+Number(value.value||0)+'">')+'</div>';
+  }
+
+  function expressionText(expr) {
+    const v=(S.doc.variables||[]).find(x=>x.id===expr.varId);
+    const op=({ '==':'=','!=':'≠','>':'>','>=':'≥','<':'<','<=':'≤' })[expr.op] || expr.op;
+    return (v?v.name:'?')+' '+op+' '+(typeof expr.value==='boolean'?(expr.value?'是':'否'):expr.value);
+  }
+
+  function conditionExpressions(n) {
+    return Array.isArray(n.conditions) ? n.conditions : [];
+  }
+
+  function conditionEditor(holder, index) {
+    const list=Array.isArray(holder.conditions)?holder.conditions:[];
+    return '<div class="choice-condition-list">'+list.map((c,j)=>'<div class="choice-condition-row">'+expressionHTML(c).replace(/data-expr="([^"]+)"/g,'data-choice-cond="'+index+'" data-cond-expr="'+j+'" data-expr="$1"')+'<button class="del" data-act="del-choice-condition" data-idx="'+index+'" data-condition="'+j+'" title="删除条件">✕</button></div>').join('')+'</div><button class="btn" data-act="add-choice-condition" data-idx="'+index+'"'+(S.doc.variables.length?'':' disabled')+'>＋ 添加应满足条件</button>';
+  }
+
+  function effectText(f){
+    const name=S.doc.variables.find(v=>v.id===f.varId)?.name||'?';
+    return name+' '+(f.op==='toggle'?'反转':f.op==='add'?(f.value>=0?'+':'')+f.value:'= '+(typeof f.value==='boolean'?(f.value?'是':'否'):f.value));
+  }
+  function effectStack(o){
+    return o.effects?.length?'<span class="effect-stack">'+o.effects.map(f=>'<span class="opt-effect">'+esc(effectText(f))+'</span>').join('')+'</span>':'';
+  }
+  function choiceLabel(o,label){
+    return '<span class="choice-content"><span class="choice-copy"><span class="choice-title">'+esc(label)+'</span>'+conditionExpressions(o).map(c=>'<span class="choice-predicate">'+esc(expressionText(c))+'</span>').join('')+'</span>'+effectStack(o)+'</span>';
+  }
+  function effectEditor(holder, index) {
+    const effects=(holder.type==='ending'?holder:holder.options[index]).effects||[];
+    return '<div class="effect-editor"><select data-effect-var="'+index+'">'+(S.doc.variables||[]).map(v=>'<option value="'+esc(v.id)+'">'+esc(v.name)+' · '+(v.type==='boolean'?'布尔':'整数')+'</option>').join('')+'</select><select data-effect-op="'+index+'"><option value="add">增加</option><option value="set">设为</option><option value="toggle">反转</option></select><span class="effect-value-wrap"><input type="number" step="1" data-effect-value="'+index+'" value="1"><select data-effect-bool-value="'+index+'"><option value="true">是</option><option value="false">否</option></select></span><button class="btn" data-act="add-effect" data-idx="'+index+'"'+(S.doc.variables.length?'':' disabled')+'>添加效果</button></div><div class="effect-list">'+effects.map((fx,j)=>{const v=(S.doc.variables||[]).find(x=>x.id===fx.varId);return '<div class="effect-chip">'+esc(effectText(fx))+' <button class="del" data-act="del-effect" data-idx="'+index+'" data-effect="'+j+'">✕</button></div>';}).join('')+'</div>';
+  }
+
+  function conditionsPass(conditions, values) {
+    return conditions.every(c=>testExpression(c,values));
+  }
+
+  function inspectorVariables() {
+    let h='<div class="insp-section vars-section"><h3>全局变量</h3><div class="tip">每次预览从初始值开始；选项效果会在进入后续节点时生效。</div><div class="var-list">';
+    (S.doc.variables||[]).forEach((v,i)=>{
+      h+='<div class="var-row"><input data-var="name" data-vid="'+esc(v.id)+'" value="'+esc(v.name)+'" aria-label="变量名称"><select data-var="type" data-vid="'+esc(v.id)+'"><option value="integer"'+(v.type==='integer'?' selected':'')+'>整数</option><option value="boolean"'+(v.type==='boolean'?' selected':'')+'>布尔</option></select>'+
+      (v.type==='boolean' ? '<select data-var="initial" data-vid="'+esc(v.id)+'"><option value="true"'+(v.initial?' selected':'')+'>是</option><option value="false"'+(!v.initial?' selected':'')+'>否</option></select>' : '<input type="number" step="1" data-var="initial" data-vid="'+esc(v.id)+'" value="'+Number(v.initial||0)+'" aria-label="初始值">')+
+      '<button class="del" data-act="delvar" data-vid="'+esc(v.id)+'" title="删除变量">✕</button></div>';
+    });
+    h+='</div><button class="btn wide" data-act="addvar">＋ 添加变量</button></div>'; return h;
+  }
+
+  function inspectorNode(n) {
+    const t = TYPES[n.type] || TYPES.scene;
+    const head = '<div class="insp-head">' +
+      '<span class="pill" style="--pc:' + t.color + '">' + esc(t.label) + '</span>' +
+      '<span class="node-title" style="flex:1;font-size:11.5px;color:#7b8798">' + esc(titleOf(n)) + '</span>' +
+      '</div>';
+
+    let h = head;
+    h += '<div class="insp-section">';
+    h += field('节点类型',
+      '<select data-prop="type">' + Object.keys(TYPES).map((k) =>
+        '<option value="' + k + '"' + (k === n.type ? ' selected' : '') + '>' + TYPES[k].label + '</option>'
+      ).join('') + '</select>');
+    h += field('标题 / 分镜名', inputHTML('title', n.title, '例如：天台 · 放学后'));
+    h += '<label class="fixed-toggle"><input type="checkbox" data-prop="fixed"' + (n.fixed ? ' checked' : '') + '> <span>固定节点位置</span></label>';
+    h += '<div class="tip fixed-tip">自动整理会保留这个位置并避开节点；手动拖动不会解除固定。</div>';
+    h += '</div>';
+
+    if (n.type === 'scene' || n.type === 'start') {
+      h += '<div class="insp-section"><h3>台词</h3>';
+      h += field('说话人', inputHTML('speaker', n.speaker, '例如：我 / 她 / 旁白'));
+      h += field('正文', textareaHTML('text', n.text, '这一屏要说的话、心理描写或旁白', 5));
+      h += '</div>';
+    }
+
+    if (n.type === 'ending') {
+      h += '<div class="insp-section"><h3>结局</h3>';
+      h += '<label class="ending-out-toggle"><input type="checkbox" data-prop="hasOut"' + (n.hasOut ? ' checked' : '') + '> <span>允许连接到后续节点</span></label>';
+      h += '<div class="tip" style="margin-top:7px;font-size:11px;color:#57626f;line-height:1.6">适合假结局后继续解锁真结局；关闭时此节点就是线路终点。</div>';
+      h += field('结局描写', textareaHTML('text', n.text, '走到这里时，最后一段画面是什么', 5));
+      h += '</div>';
+    }
+
+    if (n.type === 'note') {
+      h += '<div class="insp-section"><h3>备注</h3>';
+      h += field('内容', textareaHTML('text', n.text, '给自己看的备忘、待定设定、伏笔提醒', 6));
+      h += '</div>';
+    }
+
+    if (n.type === 'ending') {
+      h += '<div class="insp-section"><h3>结局变量效果</h3>'+effectEditor(n,0)+'</div>';
+    }
+
+    if (n.type === 'choice' || n.type === 'condition') {
+      h += '<div class="insp-section"><h3>分支问题</h3>';
+      h += field('提示文本', textareaHTML('text', n.text, n.type === 'choice' ? '她问出口的那句话' : '判定条件说明', 3));
+      h += '</div>';
+    }
+
+    if (n.type === 'choice') {
+      h += '<div class="insp-section"><h3>选项与出口</h3>';
+      h += '<div class="optlist">';
+      n.options.forEach((o, i) => {
+        const linked = !!edgeFromPort(n.id, o.id);
+        h += '<div class="optrow">' +
+          '<span class="idx" title="' + (linked ? '已连接' : '未连接') + '" style="' + (linked ? 'color:#3ddc97' : '') + '">' + (i + 1) + '</span>' +
+          '<input type="text" data-opt="' + i + '" value="' + esc(o.text) + '" placeholder="选项文字">' +
+          '<button class="del" data-act="delopt" data-idx="' + i + '" title="删除该选项">✕</button>' +
+          '</div><details class="opt-rules" data-rule="'+esc(JSON.stringify([PROJ.id,n.id,o.id]))+'"><summary>选项条件与变量效果</summary>'+conditionEditor(o,i)+effectEditor(n,i)+'</details>';
+      });
+      h += '</div>';
+      h += '<button class="btn wide" data-act="addopt">＋ 添加一个选项</button>';
+      h += '<div class="tip" style="margin-top:9px;font-size:11px;color:#57626f;line-height:1.6">每个选项右侧有个圆点，从圆点拖到目标节点即可接线。</div>';
+      h += '</div>';
+    }
+
+    if (n.type === 'condition') {
+      h += '<div class="insp-section"><h3>条件出口</h3>';
+      h += '<div class="condition-list">'+conditionExpressions(n).map((c,i)=>'<div class="condition-rule"><span class="condition-and">'+(i?'并且':'满足')+'</span>'+expressionHTML(c).replace(/data-expr="([^"]+)"/g,'data-cond-expr="'+i+'" data-expr="$1"')+'<button class="del" data-act="del-condition" data-idx="'+i+'" title="删除条件">✕</button></div>').join('')+'</div>';
+      h += '<button class="btn wide" data-act="add-condition"'+(S.doc.variables.length?'':' disabled')+'>＋ 添加条件</button>';
+      h += '</div>';
+    }
+
+    h += '<div class="insp-section"><h3>操作</h3><div class="row-btns">';
+    h += '<button class="btn" data-act="dup" style="background:rgba(255,255,255,.045)">复制节点</button>';
+    h += '<button class="btn" data-act="center" style="background:rgba(255,255,255,.045)">居中显示</button>';
+    h += '<button class="btn" data-act="del" style="background:rgba(255,95,122,.12);color:#ff8fa3">删除</button>';
+    h += '</div>';
+    h += '<div style="margin-top:9px;font-size:10.5px;color:#4d5867">位置 ' + Math.round(n.x) + ', ' + Math.round(n.y) + '</div>';
+    h += '</div>';
+
+    return h;
+  }
+
+  function inspectorEdge(e) {
+    const a = nodeById(e.from);
+    const b = nodeById(e.to);
+    const p = a ? outPorts(a).filter((x) => x.port === e.fromPort)[0] : null;
+    let h = '<div class="insp-head"><span class="pill" style="--pc:#7c9cff">连线</span></div>';
+    h += '<div class="insp-section">';
+    h += '<div class="edge-box"><span>' + esc(titleOf(a)) + '</span><span class="arrow">→</span><span>' + esc(titleOf(b)) + '</span></div>';
+    if (p && p.label) h += '<div style="font-size:11px;color:#57626f;margin:-4px 0 10px">出口：' + esc(p.label) + '</div>';
+    h += field('连线标签', '<input type="text" data-eprop="label" value="' + esc(e.label || '') + '" placeholder="可留空，例如：好感度 +3">');
+    h += '<div class="row-btns"><button class="btn" data-act="del-edge" style="background:rgba(255,95,122,.12);color:#ff8fa3">删除这条连线</button></div>';
+    h += '</div>';
+    return h;
+  }
+
+  function inspectorMulti() {
+    const ns = selectedNodes();
+    const fixedCount = ns.filter(n => n.fixed).length;
+    const allFixed = fixedCount === ns.length;
+    const movable = ns.length - fixedCount;
+    let h = '<div class="insp-head"><span class="pill">' + S.sel.size + ' 个节点</span></div>';
+    h += '<div class="insp-section"><h3>位置保护</h3>';
+    h += '<label class="fixed-toggle"><input type="checkbox" data-act="toggle-fixed"' + (allFixed ? ' checked' : '') + '> <span>固定选中节点</span></label>';
+    h += '<div class="tip fixed-tip">已固定 ' + fixedCount + ' / ' + ns.length + ' 个。自动整理、对齐和均分只移动未固定节点，仍可手动拖动。</div>';
+    if (fixedCount && !allFixed) h += '<button class="btn" data-act="unfix">解除选中项的固定</button>';
+    h += '</div>';
+    h += '<div class="insp-section"><h3>批量操作</h3><div class="row-btns">';
+    h += '<button class="btn" data-act="align-left"' + (movable < 2 ? ' disabled' : '') + ' style="background:rgba(255,255,255,.045)">左对齐</button>';
+    h += '<button class="btn" data-act="align-top"' + (movable < 2 ? ' disabled' : '') + ' style="background:rgba(255,255,255,.045)">顶对齐</button>';
+    h += '<button class="btn" data-act="dist-v"' + (movable < 3 ? ' disabled' : '') + ' style="background:rgba(255,255,255,.045)">纵向均分</button>';
+    h += '<button class="btn" data-act="del" style="background:rgba(255,95,122,.12);color:#ff8fa3">删除</button>';
+    h += '</div></div>';
+    h += '<div class="insp-section"><h3>选中项</h3>';
+    Array.from(S.sel).forEach((id) => {
+      const n = nodeById(id);
+      if (!n) return;
+      const t = TYPES[n.type] || TYPES.scene;
+      h += '<div class="chip" style="margin:0 0 6px"><span class="dot" style="background:' + t.color + '"></span>' + (n.fixed ? '<span class="fixed-chip-mark" title="已固定">◆</span>' : '') + esc(titleOf(n)) + '</div>';
+    });
+    h += '</div>';
+    return h;
+  }
+
+  function inspectorDoc() {
+    const d = S.doc;
+    let h = '<div class="insp-head"><span class="pill" style="--pc:#7c9cff">剧本</span>' +
+      '<span class="insp-title">' + esc(d.title || '未命名剧本') + '</span></div>';
+    h += '<div class="insp-section"><h3>信息</h3>';
+    h += field('剧本名', '<input type="text" data-doc="title" value="' + esc(d.title) + '" placeholder="未命名剧本">');
+    h += field('作者', '<input type="text" data-doc="author" value="' + esc(d.author) + '" placeholder="署名">');
+    h += field('简介', '<textarea data-doc="desc" rows="3" placeholder="一句话说明这个剧本">' + esc(d.desc) + '</textarea>');
+    h += '</div>';
+
+    h += '<div class="insp-section"><h3>层间距</h3><div class="layer-gaps">';
+    for(const [key,label] of [['gapRight','横向'],['gapDown','竖向']]){
+      h += '<label class="field">'+label+'（格）<input type="number" min="0" max="1000" step="any" data-spacing="'+key+'" placeholder="自动" value="'+(d[key]??'')+'"></label>';
+    }
+    h += '</div><div class="tip">1 格 = 24 px，可填小数。留空使用默认间距，点击「整理」生效。</div></div>';
+    return h;
+  }
+
+  function openHelp() {
+    openModal({title:'使用说明',wide:true,body:'<div class="help-grid"><section><h4>画布操作</h4><ul><li>拖动画布空白处可平移，滚轮缩放。</li><li>拖节点右侧圆点到目标节点即可连线。</li><li>Ctrl 单击或 Ctrl 框选切换选择；Shift 框选追加。</li><li>双击空白处新建场景，双击节点编辑标题。</li><li>鼠标停在画布边缘可自动平移；Esc 取消当前操作。</li></ul></section><section><h4>快捷键</h4><ul class="keys"><li><span>搜索节点</span><kbd>Ctrl F</kbd></li><li><span>搜索结果切换</span><kbd>↑ / ↓</kbd></li><li><span>撤销 / 重做</span><kbd>Ctrl Z / Ctrl Shift Z</kbd></li><li><span>删除选中</span><kbd>Delete</kbd></li><li><span>复制节点</span><kbd>Ctrl D</kbd></li><li><span>全选</span><kbd>Ctrl A</kbd></li><li><span>适应画布</span><kbd>Ctrl 0</kbd></li><li><span>复制 / 粘贴</span><kbd>Ctrl C / Ctrl V</kbd></li></ul><p>按 Ctrl+F 在顶部搜索节点标题、正文、说话人、选项、条件和变量操作。输入后自动选中并居中显示第一个结果；按 ↑ / ↓ 切换时，每个命中节点都会移到画布中央。点 × 或按 Esc 关闭搜索，节点画布保持清晰。</p></section><section><h4>变量与预览</h4><ul><li>在右侧全局变量中添加整数或布尔变量，并设置初始值。</li><li>选项下方的紫色条件须全部满足。选中后执行右侧操作，进入结局时执行结局操作。通关后可带着当前变量开启下一周目。</li><li>条件节点可配置变量比较，预览按比较结果只开放对应出口。</li><li>每次重新开始预览都会重置到变量初始值。</li></ul></section><section><h4>整理与保存</h4><ul><li>选择整理方式后点「整理」，已固定的节点不会移动。</li><li>智能层级让每层整体居中，按上一层的节点顺序排列各组分支，组内按选项顺序排列。竖向布局从左到右，横向布局从上到下。</li><li>树形排序让每层子节点围绕上一级节点居中展开。横向按每列实际高度、竖向按每行实际宽度收拢短分支。旧项目点「整理」后应用。</li><li>直角折线会自动调整折点，尽量避开相邻分支。中点附近受阻时，会先在其他位置尝试两折连接，再考虑绕行。同一节点通往同一目标的选项仍可合流。</li><li>合并回线与节点至少相隔一格（24 px）。为减少交叉或重叠，回线可以离节点更远。</li><li>项目会自动保存；可用导入、导出 JSON 备份或迁移。</li><li>导出图支持 SVG 和高分辨率 PNG。</li></ul></section></div>',footer:'<div class="grow"></div><button class="btn" data-close>知道了</button>'});
+  }
+
+  /* ============================ 渲染 · 状态栏 ============================ */
+
+  function updateStatus() {
+    if (!el.statNodes) return;
+    el.statNodes.textContent = S.doc.nodes.length + ' 节点';
+    el.statEdges.textContent = S.doc.edges.length + ' 连线';
+    $('#stat-choices').textContent = S.doc.nodes.filter(n=>n.type==='choice').length+' 选择点';
+    $('#stat-endings').textContent = S.doc.nodes.filter(n=>n.type==='ending').length+' 结局';
+    const issues = collectIssues();
+    el.statHint.textContent = issues.length ? (issues.length + ' 处待检查') : '结构完整';
+    el.statHint.classList.toggle('warn', issues.length > 0);
+  }
+
+  function countDeadEnds() {
+    let c = 0;
+    S.doc.nodes.forEach((n) => {
+      if (n.type === 'ending' || n.type === 'note') return;
+      outPorts(n).forEach((p) => { if (!edgeFromPort(n.id, p.port)) c++; });
+    });
+    return c;
+  }
+
+  /* ============================ 整页渲染 ============================ */
+
+  function render() {
+    pruneEdges();
+    renderNodes();
+    renderEdges();
+    renderInspector();
+    updateStatus();
+  }
+
+  /* ============================ 视图（平移 / 缩放） ============================ */
+
+  function applyView() {
+    const v = S.view;
+    el.world.style.transform = 'translate(' + v.x + 'px,' + v.y + 'px) scale(' + v.scale + ')';
+    el.canvas.style.backgroundSize =
+      (GRID * v.scale) + 'px ' + (GRID * v.scale) + 'px, ' +
+      (GRID * 5 * v.scale) + 'px ' + (GRID * 5 * v.scale) + 'px';
+    el.canvas.style.backgroundPosition = v.x + 'px ' + v.y + 'px, ' + v.x + 'px ' + v.y + 'px';
+    const zoom = Math.round(v.scale * 100) + '%';
+    if (el.zoomLabel && el.zoomLabel.textContent !== zoom) el.zoomLabel.textContent = zoom;
+  }
+
+  function screenToWorld(cx, cy, r = el.canvas.getBoundingClientRect()) {
+    return {
+      x: (cx - r.left - S.view.x) / S.view.scale,
+      y: (cy - r.top - S.view.y) / S.view.scale
+    };
+  }
+
+  function zoomAt(cx, cy, factor) {
+    const r = el.canvas.getBoundingClientRect();
+    const p = {
+      x: (cx - r.left - S.view.x) / S.view.scale,
+      y: (cy - r.top - S.view.y) / S.view.scale
+    };
+    S.view.scale = clamp(S.view.scale * factor, 0.15, 2.6);
+    S.view.x = cx - r.left - p.x * S.view.scale;
+    S.view.y = cy - r.top - p.y * S.view.scale;
+    applyView();
+    if (activeDrag) activeDrag.refresh();
+  }
+
+  function zoomCenter(factor) {
+    const r = el.canvas.getBoundingClientRect();
+    zoomAt(r.left + el.canvas.clientWidth / 2, r.top + el.canvas.clientHeight / 2, factor);
+  }
+
+  function nodeBox(n) {
+    const ne = nodeEl(n.id);
+    const w = ne ? ne.offsetWidth : adaptiveWidth(n);
+    const h = ne ? ne.offsetHeight : 110;
+    return { x: n.x, y: n.y, w: w, h: h };
+  }
+
+  function boundsOf(nodes, routes) {
+    if (!nodes.length) return { x: 0, y: 0, w: 800, h: 600 };
+    let x1 = Infinity, y1 = Infinity, x2 = -Infinity, y2 = -Infinity;
+    nodes.forEach((n) => {
+      const b = nodeBox(n);
+      x1 = Math.min(x1, b.x);
+      y1 = Math.min(y1, b.y);
+      x2 = Math.max(x2, b.x + b.w);
+      y2 = Math.max(y2, b.y + b.h);
+    });
+    // 回线可能在所有节点外；适应画布与 PNG 都要给转弯、标签留出空间。
+    if (routes) for (const route of routes) {
+      for (const p of route.points) {
+        x1 = Math.min(x1, p.x); x2 = Math.max(x2, p.x);
+        y1 = Math.min(y1, p.y); y2 = Math.max(y2, p.y);
+      }
+      if (route.label) {
+        const half = route.label.length * 5.5 + 6;
+        x1 = Math.min(x1, route.mid.x - half); x2 = Math.max(x2, route.mid.x + half);
+        y1 = Math.min(y1, route.mid.y - 18);
+      }
+    }
+    return { x: x1, y: y1, w: Math.max(1, x2 - x1), h: Math.max(1, y2 - y1) };
+  }
+
+  function fitView() {
+    const cw = el.canvas.clientWidth;
+    const ch = el.canvas.clientHeight;
+    const b = boundsOf(S.doc.nodes, edgeRoutes());
+    const pad = 70;
+    const sc = clamp(Math.min((cw - pad * 2) / b.w, (ch - pad * 2) / b.h), 0.15, 1.25);
+    S.view.scale = sc;
+    S.view.x = (cw - b.w * sc) / 2 - b.x * sc;
+    S.view.y = (ch - b.h * sc) / 2 - b.y * sc;
+    applyView();
+    scheduleEdges();
+  }
+
+  function centerOn(nodeId) {
+    const n = nodeById(nodeId);
+    if (!n) return;
+    const box = nodeBox(n);
+    const cw = el.canvas.clientWidth;
+    const ch = el.canvas.clientHeight;
+    S.view.x = cw / 2 - (box.x + box.w / 2) * S.view.scale;
+    S.view.y = ch / 2 - (box.y + box.h / 2) * S.view.scale;
+    applyView();
+    scheduleEdges();
+  }
+
+  /* ============================ 拖拽基座 ============================ */
+
+  let activeDrag = null;
+
+  // 视图的位移方向与鼠标探索的方向相反。在触发带内从零平滑加速，越界后封顶。
+  function edgeRate(pos, size) {
+    const band = Math.min(PAN_BAND, size / 4);
+    if (band <= 0) return 0;
+    const depth = clamp(1 - Math.min(pos, size - pos) / band, 0, 1);
+    return (pos < size / 2 ? 1 : -1) * depth * depth;
+  }
+
+  function beginDrag(down, onMove, onEnd, { autoPan = false } = {}) {
+    const canvas = el.canvas;
+    const id = down.pointerId;
+    let point = null, raf = 0, lastTime = 0;
+
+    // 即使鼠标停在边缘没有新的 pointermove，也要继续跟随视图更新选框、连线或节点。
+    function tick(now) {
+      raf = 0;
+      const r = canvas.getBoundingClientRect();
+      const dx = edgeRate(point.clientX - r.left, r.width);
+      const dy = edgeRate(point.clientY - r.top, r.height);
+      if (!dx && !dy) return;
+      const dt = clamp(now - lastTime, 0, 50) / 1000;
+      lastTime = now;
+      const step = PAN_SPEED * dt / Math.max(1, Math.hypot(dx, dy));
+      S.view.x += dx * step;
+      S.view.y += dy * step;
+      applyView(); // 已有的节点和连线共享 world 变换，不需要为平移重新计算路径。
+      onMove(point, r);
+      raf = requestAnimationFrame(tick);
+    }
+
+    function refresh() {
+      if (!point || !autoPan) return;
+      const r = canvas.getBoundingClientRect();
+      onMove(point, r);
+      if (!raf && (edgeRate(point.clientX - r.left, r.width) || edgeRate(point.clientY - r.top, r.height))) {
+        lastTime = performance.now();
+        raf = requestAnimationFrame(tick);
+      }
+    }
+
+    function move(ev) {
+      if (ev.pointerId !== id) return;
+      if (ev.isTrusted && ev.pointerType === 'mouse' && !ev.buttons) { cancel(); return; }
+      if (!point) {
+        // 单击、按住不动或轻微抖动都不平移，也不触发网格吸附。
+        if (Math.hypot(ev.clientX - down.clientX, ev.clientY - down.clientY) < 3) return;
+        // 真正开始拖动后才捕获，避免把节点双击重定向到画布。未支持捕获时仍有 window 监听。
+        if (ev.isTrusted && canvas.setPointerCapture) {
+          try { canvas.setPointerCapture(id); } catch (_) { /* 指针已释放 */ }
+        }
+      }
+      point = ev;
+      if (autoPan) refresh();
+      else onMove(ev);
+    }
+
+    function finish(ev) {
+      if (ev && ev.pointerId !== id) return;
+      const cancelled = !ev || ev.type !== 'pointerup';
+      activeDrag = null;
+      cancelAnimationFrame(raf);
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', finish);
+      window.removeEventListener('pointercancel', finish);
+      canvas.removeEventListener('lostpointercapture', lost);
+      window.removeEventListener('blur', cancel);
+      window.removeEventListener('pagehide', cancel);
+      document.removeEventListener('visibilitychange', visibility);
+      if (canvas.hasPointerCapture && canvas.hasPointerCapture(id)) canvas.releasePointerCapture(id);
+      // 最后一次移动与松开可能不在同一点，落点以松开时的真实坐标为准。
+      if (!cancelled && point && autoPan) onMove(ev, canvas.getBoundingClientRect());
+      onEnd(cancelled, !!point);
+    }
+    function cancel() { finish(null); }
+    function visibility() { if (document.hidden) cancel(); }
+    function lost(ev) { if (ev.target === canvas && ev.pointerId === id) cancel(); }
+    activeDrag = { cancel, refresh };
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', finish);
+    window.addEventListener('pointercancel', finish);
+    canvas.addEventListener('lostpointercapture', lost);
+    window.addEventListener('blur', cancel);
+    window.addEventListener('pagehide', cancel);
+    document.addEventListener('visibilitychange', visibility);
+  }
+
+  /* ============================ 选择 ============================ */
+
+  function clearSelection() {
+    if (!S.sel.size && !S.selEdgeId) return;
+    S.sel = new Set();
+    S.selEdgeId = null;
+    renderNodes();
+    renderEdges();
+    renderInspector();
+  }
+
+  function selectNode(id, additive) {
+    if (additive) {
+      if (S.sel.has(id)) S.sel.delete(id);
+      else S.sel.add(id);
+    } else {
+      S.sel = new Set([id]);
+    }
+    S.selEdgeId = null;
+    renderNodes();
+    renderEdges();
+    renderInspector();
+  }
+
+  function selectEdge(id) {
+    S.selEdgeId = id;
+    S.sel = new Set();
+    renderNodes();
+    renderEdges();
+    renderInspector();
+  }
+
+  /* ============================ 指针交互 ============================ */
+
+  function onPointerDown(e) {
+    if (activeDrag || e.button === 2) return;
+
+    const portEl = e.target.closest ? e.target.closest('.port') : null;
+    const nodeElm = e.target.closest ? e.target.closest('.node') : null;
+    const hitEl = e.target.closest ? e.target.closest('.edge-hit') : null;
+
+    if (portEl && portEl.classList.contains('out') && nodeElm) {
+      e.preventDefault();
+      startConnect(nodeElm.getAttribute('data-id'), portEl.getAttribute('data-port'), e);
+      return;
+    }
+
+    if (e.button === 1 || S.spaceDown) {
+      e.preventDefault();
+      startPan(e);
+      return;
+    }
+
+    if (hitEl) {
+      e.preventDefault();
+      selectEdge(hitEl.getAttribute('data-edge'));
+      return;
+    }
+
+    if (nodeElm) {
+      e.preventDefault();
+      startNodeDrag(nodeElm.getAttribute('data-id'), e);
+      return;
+    }
+
+    // Ctrl 框选反转命中项，Shift 框选只追加；不按修饰键时照常平移。
+    if (e.ctrlKey || e.metaKey || e.shiftKey) {
+      e.preventDefault();
+      startMarquee(e, e.ctrlKey || e.metaKey);
+      return;
+    }
+    startPan(e, { clearOnClick: true });
+  }
+
+  /* ---------------------------- 拖动节点 ---------------------------- */
+
+  function startNodeDrag(id, e) {
+    const node = nodeById(id);
+    if (!node) return;
+
+    if (e.ctrlKey || e.metaKey || e.shiftKey) {
+      selectNode(id, true);
+      if (!S.sel.has(id)) return; // 取消选中后不拖
+    } else if (!S.sel.has(id)) {
+      selectNode(id, false);
+    } else {
+      S.selEdgeId = null;
+      renderEdges();
+      renderInspector();
+    }
+
+    const start = screenToWorld(e.clientX, e.clientY);
+    const base = { x: node.x, y: node.y };
+    const origin = new Map();
+    const draggedIds = e.ctrlKey || e.metaKey ? [id] : Array.from(S.sel);
+    draggedIds.forEach((nid) => {
+      const n = nodeById(nid);
+      if (n) origin.set(nid, { x: n.x, y: n.y });
+    });
+
+    const moving = [];
+    draggedIds.forEach((nid) => { const ne = nodeEl(nid); if (ne) { ne.classList.add('dragging'); moving.push(ne); } });
+
+    beginDrag(e, function (ev, r) {
+      const p = screenToWorld(ev.clientX, ev.clientY, r);
+      let dx = p.x - start.x;
+      let dy = p.y - start.y;
+
+      if (S.snap !== false && !ev.altKey) {
+        dx = Math.round((base.x + dx) / GRID) * GRID - base.x;
+        dy = Math.round((base.y + dy) / GRID) * GRID - base.y;
+      }
+
+      origin.forEach(function (o, nid) {
+        const n = nodeById(nid);
+        if (!n) return;
+        n.x = Math.round(o.x + dx);
+        n.y = Math.round(o.y + dy);
+        const ne = nodeEl(nid);
+        if (ne) {
+          ne.style.left = n.x + 'px';
+          ne.style.top = n.y + 'px';
+        }
+      });
+      scheduleEdges();
+    }, function (cancelled, moved) {
+      moving.forEach((ne) => ne.classList.remove('dragging'));
+      if (cancelled && moved) {
+        origin.forEach((p, nid) => {
+          const n = nodeById(nid);
+          if (n) { n.x = p.x; n.y = p.y; }
+        });
+        render();
+      } else if (moved) {
+        commitNow();
+        renderInspector();
+      }
+    }, { autoPan: true });
+  }
+
+  /* ---------------------------- 拖出连线 ---------------------------- */
+
+  function startConnect(fromId, fromPort, e) {
+    const from = nodeById(fromId);
+    if (!from) return;
+    const a = portPos(fromId, fromPort);
+    if (!a) return;
+
+    el.canvas.classList.add('connecting');
+    el.tempEdge.style.display = 'block';
+    el.tempEdge.setAttribute('d', '');
+
+    let target = null;
+
+    beginDrag(e, function (ev, r) {
+      const p = screenToWorld(ev.clientX, ev.clientY, r);
+      // 指针被画布捕获时也要命中正在它下方经过的真实卡片，不能用 ev.target。
+      const over = document.elementFromPoint(ev.clientX, ev.clientY);
+      el.tempEdge.setAttribute('d', previewPath(a, p));
+      const tEl = over && over.closest ? over.closest('.node') : null;
+      const tId = tEl ? tEl.getAttribute('data-id') : null;
+
+      let ok = false;
+      if (tId && tId !== fromId) {
+        const tNode = nodeById(tId);
+        ok = !!(tNode && hasInPort(tNode) && tNode.type !== 'note');
+      }
+      const next = ok ? tId : null;
+      if (next !== S.hoverTarget) {
+        S.hoverTarget = next;
+        $$('.node.hover-target', el.nodes).forEach((x) => x.classList.remove('hover-target'));
+        if (next && tEl) tEl.classList.add('hover-target');
+      }
+      target = next;
+    }, function (cancelled) {
+      el.canvas.classList.remove('connecting');
+      el.tempEdge.style.display = 'none';
+      el.tempEdge.setAttribute('d', '');
+      S.hoverTarget = null;
+      $$('.node.hover-target', el.nodes).forEach((x) => x.classList.remove('hover-target'));
+      if (!cancelled && target) connectPorts(fromId, fromPort, target);
+    }, { autoPan: true });
+  }
+
+  function connectPorts(fromId, fromPort, toId) {
+    if (fromId === toId) return;
+    const from = nodeById(fromId);
+    const to = nodeById(toId);
+    if (!from || !to || !hasInPort(to)) return;
+
+    // 一个出口只连一个目标：先移除旧连线
+    const old = S.doc.edges.filter((e) => e.from === fromId && e.fromPort === fromPort)[0];
+    if (old && old.to === toId) return;
+    if (old) S.doc.edges = S.doc.edges.filter((e) => e.id !== old.id);
+
+    S.doc.edges.push({
+      id: uid('e'),
+      from: fromId,
+      fromPort: fromPort,
+      to: toId,
+      label: ''
+    });
+    S.selEdgeId = null;
+    render();
+    commitNow();
+    toast(old ? '已改接到「' + titleOf(to) + '」' : '已连接到「' + titleOf(to) + '」');
+  }
+
+  /* ---------------------------- 框选 ---------------------------- */
+
+  function startMarquee(e, toggleHits) {
+    // 起点和命中范围都记在剧情坐标系中。即使起点已滑出屏幕，也不能丢掉起点附近的节点。
+    const start = screenToWorld(e.clientX, e.clientY);
+    const box = document.createElement('div');
+    box.className = 'marquee';
+    box.style.display = 'none';
+    el.canvas.appendChild(box);
+
+    let rect = null;
+    beginDrag(e, function (ev, r) {
+      const end = screenToWorld(clamp(ev.clientX, r.left, r.right), clamp(ev.clientY, r.top, r.bottom), r);
+      const x1 = Math.min(start.x, end.x), y1 = Math.min(start.y, end.y);
+      const x2 = Math.max(start.x, end.x), y2 = Math.max(start.y, end.y);
+      const v = S.view;
+      box.style.display = 'block';
+      box.style.left = (v.x + x1 * v.scale) + 'px';
+      box.style.top = (v.y + y1 * v.scale) + 'px';
+      box.style.width = ((x2 - x1) * v.scale) + 'px';
+      box.style.height = ((y2 - y1) * v.scale) + 'px';
+      rect = { x1, y1, x2, y2 };
+    }, function (cancelled) {
+      box.remove();
+      if (cancelled || !rect) return;
+      const picked = new Set(S.sel);
+      for (const card of el.nodes.children) {
+        const l = card.offsetLeft, t = card.offsetTop;
+        if (l < rect.x2 && l + card.offsetWidth > rect.x1 && t < rect.y2 && t + card.offsetHeight > rect.y1) {
+          const id = card.dataset.id;
+          if (toggleHits && picked.has(id)) picked.delete(id);
+          else picked.add(id);
+        }
+      }
+      S.sel = picked;
+      S.selEdgeId = null;
+      renderNodes();
+      renderEdges();
+      renderInspector();
+    }, { autoPan: true });
+  }
+
+  /* ---------------------------- 平移画布 ---------------------------- */
+
+  function startPan(e, opts) {
+    opts = opts || {};
+    const start = { x: e.clientX, y: e.clientY, vx: S.view.x, vy: S.view.y };
+    el.canvas.classList.add('grabbing');
+    beginDrag(e, function (ev) {
+      S.view.x = start.vx + (ev.clientX - start.x);
+      S.view.y = start.vy + (ev.clientY - start.y);
+      applyView();
+    }, function (cancelled, moved) {
+      el.canvas.classList.remove('grabbing');
+      if (!cancelled && !moved && opts.clearOnClick) clearSelection();
+    });
+  }
+
+  /* ============================ 节点操作 ============================ */
+
+  function viewportCenterWorld() {
+    const cw = el.canvas.clientWidth;
+    const ch = el.canvas.clientHeight;
+    return screenToWorld(
+      el.canvas.getBoundingClientRect().left + cw / 2,
+      el.canvas.getBoundingClientRect().top + ch / 2
+    );
+  }
+
+  function addNodeAt(type, x, y, opts) {
+    opts = opts || {};
+    const n = makeNode(type, x, y);
+    S.doc.nodes.push(n);
+    S.sel = new Set([n.id]);
+    S.selEdgeId = null;
+    render();
+    commitNow();
+    if (opts.focus !== false) focusNodeTitle();
+    return n;
+  }
+
+  function addNodeCentered(type) {
+    const c = viewportCenterWorld();
+    const n = addNodeAt(type, c.x - NODE_W / 2 + (Math.random() * 40 - 20), c.y - 60);
+    return n;
+  }
+
+  function focusNodeTitle() {
+    const inp = el.inspector.querySelector('input[data-prop="title"]');
+    if (inp) {
+      inp.focus();
+      inp.select();
+    }
+  }
+
+  function deleteSelected() {
+    if (S.selEdgeId) {
+      S.doc.edges = S.doc.edges.filter((e) => e.id !== S.selEdgeId);
+      S.selEdgeId = null;
+      render();
+      commitNow();
+      toast('已删除连线');
+      return;
+    }
+    if (!S.sel.size) return;
+    const ids = new Set(S.sel);
+    S.doc.nodes = S.doc.nodes.filter((n) => !ids.has(n.id));
+    S.doc.edges = S.doc.edges.filter((e) => !ids.has(e.from) && !ids.has(e.to));
+    const n = ids.size;
+    S.sel = new Set();
+    render();
+    commitNow();
+    toast('已删除 ' + n + ' 个节点');
+  }
+
+  function duplicateSelected() {
+    if (!S.sel.size) return;
+    const ids = Array.from(S.sel);
+    const map = {};
+    const created = [];
+    ids.forEach((id) => {
+      const src = nodeById(id);
+      if (!src) return;
+      const copy = JSON.parse(JSON.stringify(src));
+      copy.id = uid('n');
+      copy.x += 48;
+      copy.y += 48;
+      copy.options = (copy.options || []).map(function (o) {
+        return { id: uid('o'), text: o.text };
+      });
+      map[src.id] = copy;
+      S.doc.nodes.push(copy);
+      created.push(copy.id);
+    });
+    S.sel = new Set(created);
+    S.selEdgeId = null;
+    render();
+    commitNow();
+    toast('已复制 ' + created.length + ' 个节点');
+  }
+
+  function changeType(n, type) {
+    if (n.type === type) return;
+    const wasMulti = n.type === 'choice' || n.type === 'condition';
+    n.type = type;
+    if (type === 'choice') {
+      if (!n.options || !n.options.length) {
+        n.options = [
+          { id: uid('o'), text: '选项 A' },
+          { id: uid('o'), text: '选项 B' }
+        ];
+      }
+    }
+    if (type === 'condition') {
+      if (!n.yes) n.yes = '是';
+      if (!n.no) n.no = '否';
+    }
+    if (wasMulti && type !== 'choice' && type !== 'condition') {
+      const removed = S.doc.edges.length;
+      S.doc.edges = S.doc.edges.filter((e) => e.from !== n.id);
+      if (S.doc.edges.length !== removed) toast('类型已改，原来的分支连线被清掉了');
+    }
+    if (type === 'note' || (type === 'ending' && !n.hasOut)) {
+      S.doc.edges = S.doc.edges.filter((e) => e.from !== n.id);
+    }
+    if (type !== 'ending') n.hasOut = false;
+    if (!hasInPort(n)) {
+      S.doc.edges = S.doc.edges.filter((e) => e.to !== n.id);
+    }
+    render();
+    commitNow();
+  }
+
+  function addOption(n) {
+    n.options = n.options || [];
+      n.options.push({ id: uid('o'), text: '选项 ' + String.fromCharCode(65 + n.options.length), effects:[], conditions:[] });
+    render();
+    commitNow();
+  }
+
+  function deleteOption(n, idx) {
+    if (n.options.length <= 1) { toast('至少保留一个选项'); return; }
+    const removed = n.options.splice(idx, 1)[0];
+    S.doc.edges = S.doc.edges.filter((e) => !(e.from === n.id && e.fromPort === removed.id));
+    render();
+    commitNow();
+  }
+
+  /* ============================ 批量对齐 ============================ */
+
+  function selectedNodes() {
+    return Array.from(S.sel).map(nodeById).filter(Boolean);
+  }
+
+  function setSelectedFixed(value) {
+    const nodes = selectedNodes().filter(n => n.fixed !== value);
+    if (!nodes.length) return;
+    if (commitTimer) commitNow();
+    nodes.forEach(n => { n.fixed = value; });
+    render();
+    commitNow();
+    toast(value ? '已固定 ' + nodes.length + ' 个节点' : '已解除 ' + nodes.length + ' 个节点的固定');
+  }
+
+  function alignLeft() {
+    const ns = selectedNodes().filter(n => !n.fixed);
+    if (ns.length < 2) return;
+    const x = Math.min.apply(null, ns.map((n) => n.x));
+    ns.forEach((n) => { n.x = x; });
+    render();
+    commitNow();
+  }
+
+  function alignTop() {
+    const ns = selectedNodes().filter(n => !n.fixed);
+    if (ns.length < 2) return;
+    const y = Math.min.apply(null, ns.map((n) => n.y));
+    ns.forEach((n) => { n.y = y; });
+    render();
+    commitNow();
+  }
+
+  function distributeV() {
+    const ns = selectedNodes().filter(n => !n.fixed).sort((a, b) => a.y - b.y);
+    if (ns.length < 3) return;
+    const boxes = ns.map(nodeBox);
+    const first = boxes[0];
+    const last = boxes[boxes.length - 1];
+    const totalH = boxes.reduce((s, b) => s + b.h, 0);
+    const span = (last.y + last.h) - first.y;
+    const gap = (span - totalH) / (ns.length - 1);
+    let cursor = first.y;
+    ns.forEach(function (n, i) {
+      n.y = Math.round(cursor);
+      cursor += boxes[i].h + gap;
+    });
+    render();
+    commitNow();
+  }
+
+  /* ============================ 自动整理布局 ============================ */
+
+  function computeLayoutPositions(nodes, edges, sizes, mode, depth = NODE_W, spacing = null) {
+    const dict = () => Object.create(null);
+    const byId = dict(), order = dict(), incoming = dict(), outgoing = dict(), undirected = dict();
+    nodes.forEach(function (n, i) {
+      byId[n.id] = n; order[n.id] = i;
+      incoming[n.id] = []; outgoing[n.id] = []; undirected[n.id] = [];
+    });
+    edges.forEach(function (e, i) {
+      if (!byId[e.from] || !byId[e.to] || byId[e.to].type==='start') return;
+      const link = { to: e.to, from: e.from, port: e.fromPort, edgeIndex: i };
+      outgoing[e.from].push(link); incoming[e.to].push(link);
+      undirected[e.from].push(e.to); undirected[e.to].push(e.from);
+    });
+    function portRank(n, port) {
+      if (n.type === 'condition') return port === 'yes' ? 0 : port === 'no' ? 1 : 9;
+      if (n.type === 'choice') {
+        const i = (n.options || []).findIndex((o) => o.id === port);
+        return i < 0 ? 9 : i;
+      }
+      return 0;
+    }
+    Object.keys(outgoing).forEach(function (id) {
+      outgoing[id].sort((a, b) => portRank(byId[id], a.port) - portRank(byId[id], b.port) || a.edgeIndex - b.edgeIndex);
+    });
+
+    const seen = dict(), components = [], isolated = [];
+      const starts = nodes.filter(n => n.type === 'start');
+      const startIds = new Set(starts.map(n => n.id));
+    nodes.forEach(function (seed) {
+      if (seen[seed.id]) return;
+      if (seed.type!=='start' && !undirected[seed.id].length) { isolated.push(seed); return; }
+      const comp = [], queue = [seed.id]; seen[seed.id] = true;
+      for (let i = 0; i < queue.length; i++) {
+        const id = queue[i]; comp.push(byId[id]);
+        undirected[id].forEach(function (next) {
+          if (!seen[next]) { seen[next] = true; queue.push(next); }
+        });
+      }
+      comp.sort((a, b) => order[a.id] - order[b.id]);
+      components.push(comp);
+    });
+
+    const gap = { col: 118, row: 30, block: 96 };
+    const positions = dict();
+    let yOffset = 90;
+
+    // 只在布局副本中排除指向当前祖先的边。长短支线共用的节点要等所有前驱排完再定列。
+    function rankComponent(comp) {
+      const state = dict(), level = dict(), finish = [];
+      const roots = comp.filter(n => startIds.has(n.id)).concat(comp.filter(n => !incoming[n.id].length && !startIds.has(n.id)));
+      for (const seed of roots.concat(comp)) {
+        if (state[seed.id]) continue;
+        const stack = [{ id: seed.id, i: 0 }];
+        state[seed.id] = 1;
+        while (stack.length) {
+          const frame = stack[stack.length - 1];
+          const edge = outgoing[frame.id][frame.i++];
+          if (!edge) {
+            state[frame.id] = 2;
+            finish.push(frame.id);
+            stack.pop();
+          } else if (state[edge.to] === 1) {
+            edge.back = true;
+          } else if (!state[edge.to]) {
+            state[edge.to] = 1;
+            stack.push({ id: edge.to, i: 0 });
+          }
+        }
+      }
+      const topo = finish.reverse();
+      // A new playthrough starts a fresh layer even when it has an incoming
+      // unlock edge from the previous playthrough ending.
+      for (const id of topo) if (startIds.has(id)) level[id] = 0;
+      let returns = 0;
+      for (const id of topo) {
+        if (!startIds.has(id)) level[id] = level[id] || 0;
+        for (const edge of outgoing[id]) {
+          if (edge.back) { returns++; continue; }
+          if (startIds.has(edge.to)) continue;
+          level[edge.to] = Math.max(level[edge.to] || 0, level[id] + 1);
+        }
+      }
+      return { level, topo, returns };
+    }
+
+    // 每次分叉产生一组有序子行。直行剧情沿用上一行，共同剧情回到最近的公共父行。
+    // 连续的两次分叉共用垂直空间，嵌套分叉则由内向外预留足够的高度。
+    function treeRows(comp, topo, cols) {
+      const rows = [], assigned = dict(), entries = dict();
+      function makeRow(parent) {
+        const row = { parent, depth: parent ? parent.depth + 1 : 0, own: 0, forks: [], top: 0 };
+        rows.push(row);
+        return row;
+      }
+      function common(a, b) {
+        while (a.depth > b.depth) a = a.parent;
+        while (b.depth > a.depth) b = b.parent;
+        while (a !== b) { a = a.parent; b = b.parent; }
+        return a;
+      }
+      function fork(parent, targets) {
+        const lanes = targets.map(() => makeRow(parent));
+        parent.forks.push(lanes);
+        return lanes;
+      }
+      const root = makeRow(null);
+      // Every playthrough start gets its own row, even when an ending in a
+      // previous playthrough points to it as an unlock/return edge.
+      const heads = comp.filter(n => startIds.has(n.id) || !incoming[n.id].some(e => !e.back));
+      const firstRows = heads.length === 1 ? [root] : fork(root, heads);
+      heads.forEach((n, i) => { entries[n.id] = firstRows[i]; });
+      for (const id of topo) {
+        if (entries[id] && startIds.has(id)) {
+          const row = entries[id];
+          assigned[id] = row;
+          row.own = Math.max(row.own, sizes[id].h);
+          const targets = Array.from(new Set(outgoing[id].filter(e => !e.back && !startIds.has(e.to)).map(e => e.to)));
+          const children = targets.length > 1 ? fork(row, targets) : [row];
+          targets.forEach((to, i) => { entries[to] = entries[to] ? common(entries[to], children[i]) : children[i]; });
+          continue;
+        }
+        const row = entries[id];
+        assigned[id] = row;
+        row.own = Math.max(row.own, sizes[id].h);
+        // Several choice ports may converge on the same node. They form one
+        // child in the tree, not several parallel lanes.
+        const targets = Array.from(new Set(outgoing[id].filter(e => !e.back).map(e => e.to)));
+        const children = targets.length > 1 ? fork(row, targets) : [row];
+        targets.forEach((to, i) => {
+          entries[to] = entries[to] ? common(entries[to], children[i]) : children[i];
+        });
+      }
+      // Both orientations use normalized sizes. Pack siblings only on shared levels.
+      // Keep the existing lane layout for ambiguous joins or multiple starts.
+      if (heads.length === 1) {
+        const merge = (map, level, lo, hi) => {
+          const prev = map.get(level);
+          map.set(level, prev ? [Math.min(prev[0],lo), Math.max(prev[1],hi)] : [lo,hi]);
+        };
+        for (const row of rows) row.bounds = new Map();
+        let valid = true;
+        cols.forEach((col,l) => col.forEach(n => {
+          const bounds = assigned[n.id].bounds, half = sizes[n.id].h/2;
+          if (bounds.has(l)) valid = false;
+          bounds.set(l,[-half,half]);
+        }));
+        for (let i=rows.length-1;i>=0 && valid;i--) {
+          const row=rows[i];
+          for (const lanes of row.forks) {
+            const occupied=new Map();
+            let last=0;
+            for (const child of lanes) {
+              let shift=last;
+              for (const [l,[lo]] of child.bounds) {
+                if (occupied.has(l)) shift=Math.max(shift,occupied.get(l)[1]+gap.row-lo);
+              }
+              child.shift=last=shift;
+              for (const [l,[lo,hi]] of child.bounds) merge(occupied,l,lo+shift,hi+shift);
+              child.bounds=null;
+            }
+            for (const child of lanes) child.shift-=last/2;
+            for (const [l,[lo,hi]] of occupied) {
+              if (row.bounds.has(l)) valid=false;
+              row.bounds.set(l,[lo-last/2,hi-last/2]);
+            }
+          }
+        }
+        if (valid) {
+          root.center=0;
+          for (const [lo] of root.bounds.values()) root.center=Math.max(root.center,-lo);
+          for (const row of rows) if (row.parent) row.center=row.parent.center+row.shift;
+          let extent=0;
+          cols.forEach((col,l)=>col.forEach(n=>{
+            const h=sizes[n.id].h, y=Math.round(assigned[n.id].center-h/2);
+            positions[n.id]={x:80+l*(depth+gap.col),y:yOffset+y};
+            extent=Math.max(extent,y+h);
+          }));
+          return extent;
+        }
+      }
+      for (let i = rows.length - 1; i >= 0; i--) {
+        const row = rows[i];
+        row.height = row.own;
+        for (const lanes of row.forks) {
+          const h = lanes.reduce((sum, child) => sum + child.height, 0);
+          row.height = Math.max(row.height, h + gap.row * (lanes.length - 1));
+        }
+      }
+      for (const row of rows) {
+        row.y = row.top + (row.height - row.own) / 2;
+        for (const lanes of row.forks) {
+          const extra = row.height - lanes.reduce((sum, child) => sum + child.height, 0);
+          let top = row.top;
+          for (const child of lanes) {
+            child.top = top;
+            top += child.height + extra / (lanes.length - 1);
+          }
+        }
+      }
+      // Place each tree lane as a unit. Pushing only a colliding card would
+      // detach a singleton child from the center of its parent and split a
+      // nested branch across the layer.
+      let bottom = 0;
+      for (const col of cols) for (const n of col) {
+        const lane = assigned[n.id];
+        const y = Math.round(lane.top + (lane.height - sizes[n.id].h) / 2);
+        positions[n.id] = { x: 80 + (cols.indexOf(col)) * (depth + gap.col), y: yOffset + y };
+        bottom = Math.max(bottom, y + sizes[n.id].h);
+      }
+      return bottom;
+    }
+
+    components.sort((a,b) => {
+      const ar = a.filter(n => startIds.has(n.id)).length;
+      const br = b.filter(n => startIds.has(n.id)).length;
+      return br - ar || order[a[0].id] - order[b[0].id];
+    });
+    components.forEach(function (comp) {
+      const { level, topo, returns } = rankComponent(comp);
+      const cols = [];
+      for (const n of comp) {
+        const l = level[n.id];
+        (cols[l] || (cols[l] = [])).push(n);
+      }
+      // 给上下相邻的剧情块之间留出回路线的通道。
+      const skips=comp.reduce((k,n)=>k+outgoing[n.id].filter(e=>level[e.to]>level[n.id]+1).length,0);
+      const margin = Math.min(returns, 6)*38 + (components.length>1 ? 36+Math.min(12,skips)*16 : 0);
+      yOffset += margin;
+      if (mode === 'tree') {
+        yOffset += treeRows(comp, topo, cols) + margin + gap.block;
+        return;
+      }
+
+      // 智能层级按相邻列的连线重心排序，不让回边拉偏正向分支。
+      const index = dict(), score = dict();
+      const remember = col => col.forEach((n, i) => { index[n.id] = i; });
+      cols.forEach(col => {
+        col.sort((a, b) => a.y - b.y || order[a.id] - order[b.id]);
+        remember(col);
+      });
+      function sweep(l, forward) {
+        for (const n of cols[l]) {
+          const links = forward ? incoming[n.id] : outgoing[n.id];
+          let sum = 0, count = 0;
+          for (const edge of links) {
+            const other = forward ? edge.from : edge.to;
+            if (edge.back || Math.abs(level[other] - l) !== 1) continue;
+            sum += index[other];
+            count++;
+          }
+          score[n.id] = count ? sum / count : index[n.id];
+        }
+        cols[l].sort((a, b) => score[a.id] - score[b.id] || index[a.id] - index[b.id]);
+        remember(cols[l]);
+      }
+      function enforceOptionOrder(col) {
+        const current = new Map(col.map((n, i) => [n.id, i]));
+        const next = dict(), indegree = dict();
+        col.forEach(n => { next[n.id] = []; indegree[n.id] = 0; });
+        for (const parent of comp) {
+          const children = outgoing[parent.id]
+            .filter(e => !e.back && current.has(e.to) && Math.abs(level[e.to] - level[parent.id]) === 1)
+            .sort((a, b) => portRank(parent, a.port) - portRank(parent, b.port) || a.edgeIndex - b.edgeIndex)
+            .map(e => e.to)
+            .filter((id, i, all) => all.indexOf(id) === i);
+          for (let i = 1; i < children.length; i++) {
+            next[children[i - 1]].push(children[i]);
+            indegree[children[i]]++;
+          }
+        }
+        const ready = col.filter(n => indegree[n.id] === 0).sort((a, b) => current.get(a.id) - current.get(b.id));
+        const sorted = [];
+        while (ready.length) {
+          const n = ready.shift(); sorted.push(n);
+          for (const id of next[n.id]) {
+            indegree[id]--;
+            if (indegree[id] === 0) {
+              ready.push(byId[id]);
+              ready.sort((a, b) => current.get(a.id) - current.get(b.id));
+            }
+          }
+        }
+        if (sorted.length === col.length) col.splice(0, col.length, ...sorted);
+        remember(col);
+      }
+      for (let pass = 0; pass < 4; pass++) {
+        for (let i = 1; i < cols.length; i++) sweep(i, true);
+        for (let i = cols.length - 2; i >= 0; i--) sweep(i, false);
+      }
+      // 反向扫描会把有后续的分支拉到相邻分支的结局之前。逐层用已定序的
+      // 上一层重算父节点重心，再落实同一父节点内的选项顺序，供下一层使用。
+      cols.forEach((col, l) => {
+        if (l > 0) sweep(l, true);
+        enforceOptionOrder(col);
+      });
+      const heights = cols.map(col => col.reduce((h, n) => h + sizes[n.id].h + gap.row, -gap.row));
+      const height = heights.reduce((a, b) => Math.max(a, b), 0);
+      cols.forEach((col, l) => {
+        let y = yOffset + (height - heights[l]) / 2;
+        for (const n of col) {
+          positions[n.id] = { x: 80 + l * (depth + gap.col), y: Math.round(y) };
+          y += sizes[n.id].h + gap.row;
+        }
+      });
+      yOffset += height + margin + gap.block;
+    });
+
+    if (isolated.length) {
+      const cols = Math.max(1, Math.ceil(Math.sqrt(isolated.length)));
+      const rowHeights = [];
+      isolated.forEach((n, i) => { const row = Math.floor(i / cols); rowHeights[row] = Math.max(rowHeights[row] || 0, sizes[n.id].h); });
+      let y = yOffset + gap.block / 2;
+      isolated.forEach(function (n, i) {
+        const row = Math.floor(i / cols), col = i % cols;
+        positions[n.id] = { x: 80 + col * (depth + gap.col), y: Math.round(y + (rowHeights[row] - sizes[n.id].h) / 2) };
+        if (col === cols - 1 || i === isolated.length - 1) y += rowHeights[row] + gap.row;
+      });
+    }
+
+    // 自定义间距从本层最宽（竖版最高）的卡片边缘起算，不沿用全图最大宽度。
+    if(spacing!=null){
+      for(const comp of [...components,isolated]){
+        const widths=new Map(),offsets=new Map();
+        for(const n of comp){
+          const x=positions[n.id].x;
+          widths.set(x,Math.max(widths.get(x)||0,sizes[n.id].w));
+        }
+        let next=80;
+        for(const x of [...widths.keys()].sort((a,b)=>a-b)){
+          offsets.set(x,next); next+=widths.get(x)+spacing*24;
+        }
+        for(const n of comp){const p=positions[n.id];p.x=offsets.get(p.x);}
+      }
+    }
+    const pins = nodes.filter(n => n.fixed);
+    if (pins.length) placeAroundPins(nodes, components, pins, positions, sizes, gap);
+    return { positions: positions, components: components.length, isolated: isolated.length, mode: mode };
+  }
+
+  function placeAroundPins(nodes, components, pins, positions, sizes, gap) {
+    // 一个锚点平移整个剧情块。多个锚点按原始列插值，左右两端沿用最近锚点的偏移。
+    // 同列的锚点取平均偏移来引导自由节点；固定点自身总是使用用户坐标。
+    for (const comp of components) {
+      const anchors = new Map();
+      for (const n of comp) {
+        if (!n.fixed) continue;
+        const p = positions[n.id];
+        const a = anchors.get(p.x) || { x: p.x, dx: 0, dy: 0, count: 0 };
+        a.dx += n.x - p.x;
+        a.dy += n.y - p.y;
+        a.count++;
+        anchors.set(p.x, a);
+      }
+      if (!anchors.size) continue;
+      const keys = Array.from(anchors.values()).sort((a, b) => a.x - b.x);
+      keys.forEach(a => { a.dx /= a.count; a.dy /= a.count; });
+      const free = comp.filter(n => !n.fixed).map(n => positions[n.id]).sort((a, b) => a.x - b.x);
+      let i = 0;
+      for (const p of free) {
+        while (i + 1 < keys.length && keys[i + 1].x <= p.x) i++;
+        const a = keys[i], b = keys[i + 1] || a;
+        const t = a === b ? 0 : Math.max(0, (p.x - a.x) / (b.x - a.x));
+        p.x = Math.round(p.x + a.dx + t * (b.dx - a.dx));
+        p.y = Math.round(p.y + a.dy + t * (b.dy - a.dy));
+      }
+    }
+
+    // 各列从上到下安排，按障碍物的实际边界寻找最近空隙，不把分支挤到前后列。
+    const placed = pins.map(n => {
+      positions[n.id] = { x: n.x, y: n.y };
+      return { x: n.x, y: n.y, w: sizes[n.id].w || NODE_W, h: sizes[n.id].h };
+    });
+    const columns = new Map();
+    for (const n of nodes) {
+      if (n.fixed) continue;
+      const p = positions[n.id];
+      if (!columns.has(p.x)) columns.set(p.x, []);
+      columns.get(p.x).push(n);
+    }
+    for (const x of Array.from(columns.keys()).sort((a, b) => a - b)) {
+      const col = columns.get(x).sort((a, b) => positions[a.id].y - positions[b.id].y);
+      const width = col.reduce((w, n) => Math.max(w, sizes[n.id].w || NODE_W), 0);
+      const blocks = placed.filter(b => x < b.x + b.w + 18 && x + width + 18 > b.x).sort((a, b) => a.y - b.y);
+      let floor = -Infinity;
+      for (const n of col) {
+        const p = positions[n.id], h = sizes[n.id].h;
+        let above = -Infinity, below = Math.max(floor, p.y), minY = floor;
+        for (const b of blocks) {
+          const before = Math.floor(b.y - gap.row - h);
+          if (below <= before) break;
+          if (before >= minY) above = before;
+          minY = Math.max(minY, Math.ceil(b.y + b.h + gap.row));
+          below = Math.max(below, minY);
+        }
+        p.y = p.y - above < below - p.y ? above : below;
+        floor = Math.ceil(p.y + h + gap.row);
+        placed.push({ x, y: p.y, w: sizes[n.id].w || NODE_W, h });
+      }
+    }
+  }
+
+  function autoLayout(mode) {
+    const nodes = S.doc.nodes;
+    if (!nodes.length) return;
+    const count = nodes.filter(n => n.fixed).length;
+    if (count === nodes.length) { toast('所有节点均已固定，无需整理'); return; }
+    if (commitTimer) commitNow();
+    mode = mode || (el.layoutMode && el.layoutMode.value) || 'smart';
+    const sizes = Object.create(null);
+    nodes.forEach((n) => { sizes[n.id] = nodeBox(n); });
+    const down = S.doc.vertical;
+    const input = down ? nodes.map(n=>({...n,x:n.y,y:n.x})) : nodes;
+    let depth = down ? 0 : Math.max(NODE_W,...nodes.map(n=>sizes[n.id].w));
+    if (down) for (const n of nodes) {
+      const {w,h} = sizes[n.id];
+      sizes[n.id] = {w:h,h:w}; depth = Math.max(depth,h);
+    }
+    const result = computeLayoutPositions(input, S.doc.edges, sizes, mode, depth, down?S.doc.gapDown:S.doc.gapRight);
+    if (down) for (const p of Object.values(result.positions)) [p.x,p.y]=[p.y,p.x];
+    nodes.forEach(function (n) {
+      const p = result.positions[n.id];
+      if (p && !n.fixed) { n.x = p.x; n.y = p.y; }
+    });
+    render();
+    commitNow();
+    // 有固定节点时也保留视口，避免固定卡片在屏幕上跟着自动缩放跳动。
+    if (!count) fitView();
+    const modeName = mode === 'tree' ? '树形排序' : '智能层级';
+    if (count) { toast('已按' + modeName + '整理，保留 ' + count + ' 个固定节点。点「适应」查看全图'); return; }
+    const extra = (result.components > 1 ? '，分开摆放 ' + result.components + ' 个剧情块' : '') + (result.isolated ? '，' + result.isolated + ' 个未连接节点移到单独区域' : '');
+    toast('已按' + modeName + '整理' + extra);
+  }
+
+  /* ============================ 检查器事件 ============================ */
+
+  function onInspectorInput(e) {
+    const t = e.target;
+    if (!t || !t.dataset) return;
+    const d = t.dataset;
+
+    if(d.var){
+      const v=(S.doc.variables||[]).find(x=>x.id===d.vid); if(!v)return;
+      if(d.var==='name') v.name=t.value;
+      if(d.var==='initial') v.initial=v.type==='boolean'?t.value==='true':Math.trunc(Number(t.value)||0);
+      if(d.var==='name') el.inspector.querySelectorAll('.effect-editor [data-effect-var]').forEach(sel=>{const old=sel.value;sel.innerHTML=(S.doc.variables||[]).map(x=>'<option value="'+esc(x.id)+'">'+esc(x.name)+' · '+(x.type==='boolean'?'布尔':'整数')+'</option>').join('');sel.value=old;});
+      renderNodes();scheduleEdges();commitSoon(); return;
+    }
+
+    if (d.prop === 'fixed' || d.act === 'toggle-fixed') {
+      setSelectedFixed(t.checked);
+      return;
+    }
+    if (d.prop && d.prop !== 'type') {
+      const n = singleNode();
+      if (!n) return;
+      n[d.prop] = t.value;
+      if (d.prop === 'hasOut') {
+        n.hasOut = !!t.checked;
+        if (!n.hasOut) S.doc.edges = S.doc.edges.filter((edge) => edge.from !== n.id);
+        render();
+        commitNow();
+        return;
+      }
+      renderNodes();
+      scheduleEdges();
+      updateStatus();
+      if (d.prop === 'title' || d.prop === 'speaker') renderInspectorTitle();
+      commitSoon();
+      return;
+    }
+
+    if (d.opt != null) {
+      const n = singleNode();
+      if (!n || !n.options || !n.options[+d.opt]) return;
+      n.options[+d.opt].text = t.value;
+      renderNodes();
+      scheduleEdges();
+      updateStatus();
+      commitSoon();
+      return;
+    }
+
+      if(d.expr){
+      const n=singleNode(), index=+(t.dataset.condExpr||0), optionIndex=t.dataset.choiceCond==null?null:+t.dataset.choiceCond,holder=optionIndex==null?n:n&&n.options&&n.options[optionIndex];if(!n||(!holder||!Array.isArray(holder.conditions))&&n.type!=='condition')return;
+      if(n.type==='condition')n.conditions=conditionExpressions(n);const list=n.type==='condition'?n.conditions:holder.conditions,expr=list[index];if(!expr)return;
+      const key=d.expr,v=S.doc.variables.find(x=>x.id===expr.varId);
+      if(key==='varId'){expr.varId=t.value;const nv=S.doc.variables.find(x=>x.id===t.value);expr.op='==';expr.value=nv.type==='boolean'?true:0;renderInspector();}
+      else if(key==='op')expr.op=t.value;
+      else expr.value=v&&v.type==='boolean'?t.value==='true':Math.trunc(Number(t.value)||0);
+      renderNodes();scheduleEdges();commitSoon();return;
+    }
+
+    if(d.effectVar!=null||d.effectOp!=null||d.effectValue!=null||d.effectBoolValue!=null)return;
+
+    if (d.doc) {
+      S.doc[d.doc] = t.value;
+      renderInspectorTitle();
+      commitSoon();
+      return;
+    }
+
+    if (d.eprop) {
+      const ed = edgeById(S.selEdgeId);
+      if (!ed) return;
+      ed[d.eprop] = t.value;
+      renderEdges();
+      commitSoon();
+    }
+  }
+
+  function renderInspectorTitle() {
+    // 只刷新头部显示，不动输入框，避免丢焦点
+    const head = el.inspector.querySelector('.insp-head .insp-title');
+    if (head) head.textContent = S.doc.title || '未命名剧本';
+    const t = el.inspector.querySelector('.insp-head .node-title');
+    const n = singleNode();
+    if (t && n) t.textContent = titleOf(n);
+  }
+
+  function onInspectorChange(e) {
+    const t = e.target;
+    if (!t || !t.dataset) return;
+    if(t.dataset.spacing){
+      const key=t.dataset.spacing;
+      if(!t.validity.valid){t.value=S.doc[key]??'';toast('请输入 0 到 1000 之间的间距');return;}
+      S.doc[key]=validSpacing(t.valueAsNumber);
+      commitNow();return;
+    }
+    if (t.dataset.prop === 'type') {
+      const n = singleNode();
+      if (!n) return;
+      changeType(n, t.value);
+    } else if(t.dataset.var==='type'){
+      const v=(S.doc.variables||[]).find(x=>x.id===t.dataset.vid);if(!v)return;
+      v.type=t.value;v.initial=t.value==='boolean'?Boolean(v.initial):Math.trunc(Number(v.initial)||0);
+      S.doc.nodes.forEach(n=>{if(n.type==='condition')n.conditions=conditionExpressions(n).filter(c=>c.varId!==v.id);if(n.type==='ending')n.effects=(n.effects||[]).filter(f=>f.varId!==v.id);(n.options||[]).forEach(o=>{o.effects=(o.effects||[]).filter(f=>f.varId!==v.id);o.conditions=(o.conditions||[]).filter(c=>c.varId!==v.id);});});
+      render();commitNow();
+    } else if(t.dataset.effectOp!=null || t.dataset.effectVar!=null){
+      const row=t.closest('.effect-editor'),varSelect=row.querySelector('[data-effect-var]'),v=S.doc.variables.find(x=>x.id===varSelect.value),op=row.querySelector('[data-effect-op]'),bool=v&&v.type==='boolean';
+      if(t.dataset.effectVar!=null)op.innerHTML=bool?'<option value="set">设为</option><option value="toggle">反转</option>':'<option value="add">增加</option><option value="set">设为</option>';
+      row.querySelector('.effect-value-wrap').hidden=op.value==='toggle';
+      if(bool&&!['set','toggle'].includes(op.value))op.value='set'; else if(!bool&&op.value==='toggle')op.value='add';
+      row.querySelector('[data-effect-value]').hidden=bool;row.querySelector('[data-effect-bool-value]').hidden=!bool;row.querySelector('[data-effect-value]').disabled=bool;row.querySelector('[data-effect-bool-value]').disabled=!bool;
+    } else if (t.dataset.prop === 'hasOut') {
+      const n = singleNode();
+      if (!n || n.type !== 'ending') return;
+      n.hasOut = !!t.checked;
+      if (!n.hasOut) S.doc.edges = S.doc.edges.filter((edge) => edge.from !== n.id);
+      render();
+      commitNow();
+    }
+  }
+
+  function onInspectorClick(e) {
+    const btn = e.target.closest ? e.target.closest('[data-act]') : null;
+    if (!btn) return;
+    const act = btn.getAttribute('data-act');
+    const n = singleNode();
+
+    if(act==='addvar'){S.doc.variables=S.doc.variables||[];let i=1;while(S.doc.variables.some(v=>v.name==='新变量'+i))i++;S.doc.variables.push({id:uid('v'),name:'新变量'+i,type:'integer',initial:0});render();commitNow();return;}
+    if(act==='delvar'){
+      const id=btn.dataset.vid;S.doc.variables=(S.doc.variables||[]).filter(v=>v.id!==id);
+      S.doc.nodes.forEach(n=>[n,...(n.options||[])].forEach(o=>{for(const key of ['conditions','effects'])if(o[key])o[key]=o[key].filter(f=>f.varId!==id);}));
+      render();commitNow();return;
+    }
+    if(act==='add-condition'){
+      const n=singleNode();if(!n||n.type!=='condition'||!S.doc.variables.length)return;
+      n.conditions=conditionExpressions(n);const v=S.doc.variables[0];n.conditions.push({varId:v.id,op:'==',value:v.type==='boolean'?true:0});render();commitNow();return;
+    }
+    if(act==='del-condition'){
+      const n=singleNode();if(!n||n.type!=='condition')return;n.conditions=conditionExpressions(n);n.conditions.splice(+btn.dataset.idx,1);render();commitNow();return;
+    }
+    if(act==='add-choice-condition'||act==='del-choice-condition'){
+      const n=singleNode(),o=n&&n.options&&n.options[+btn.dataset.idx];if(!o)return;o.conditions=Array.isArray(o.conditions)?o.conditions:[];
+      if(act==='add-choice-condition'){const v=S.doc.variables[0];if(!v)return;o.conditions.push({varId:v.id,op:'==',value:v.type==='boolean'?true:0});}
+      else o.conditions.splice(+btn.dataset.condition,1);
+      render();commitNow();return;
+    }
+    if(act==='add-effect'){
+      const i=+btn.dataset.idx,o=n&&n.type==='ending'?n:n&&n.options&&n.options[i];if(!o)return;
+      const row=btn.closest('.effect-editor'),varId=row.querySelector('[data-effect-var]').value,v=S.doc.variables.find(x=>x.id===varId),op=row.querySelector('[data-effect-op]').value;
+      if(!v){toast('请先添加全局变量');return;}
+      o.effects=o.effects||[];o.effects.push(v.type==='boolean'?(op==='toggle'?{varId,op:'toggle'}:{varId,op:'set',value:row.querySelector('[data-effect-bool-value]').value==='true'}):{varId,op:op==='set'?'set':'add',value:Math.trunc(Number(row.querySelector('[data-effect-value]').value)||0)});render();commitNow();return;
+    }
+    if(act==='del-effect'){
+      const o=n&&n.type==='ending'?n:n&&n.options&&n.options[+btn.dataset.idx];if(o){o.effects.splice(+btn.dataset.effect,1);render();commitNow();}return;
+    }
+
+    if (act === 'del') { deleteSelected(); return; }
+    if (act === 'dup') { duplicateSelected(); return; }
+    if (act === 'center') { if (n) centerOn(n.id); return; }
+    if (act === 'delopt') { if (n) deleteOption(n, +btn.getAttribute('data-idx')); return; }
+    if (act === 'addopt') { if (n) addOption(n); return; }
+    if (act === 'del-edge') { deleteSelected(); return; }
+    if (act === 'align-left') { alignLeft(); return; }
+    if (act === 'align-top') { alignTop(); return; }
+    if (act === 'dist-v') { distributeV(); return; }
+    if (act === 'unfix') { setSelectedFixed(false); return; }
+    if (act === 'new') { newDocument(); return; }
+    if (act === 'demo') { loadDemo(); return; }
+    if (act === 'export') { exportJSON(); return; }
+    if (act === 'png') { openImageExport(); return; }
+  }
+
+  /* ============================ 右键菜单 ============================ */
+
+  let ctxMenu = null;
+
+  function closeContextMenu() {
+    if (ctxMenu) { ctxMenu.remove(); ctxMenu = null; }
+  }
+
+  function openContextMenu(e, world) {
+    closeContextMenu();
+    const menu = document.createElement('div');
+    menu.className = 'ctx-menu';
+    let html = '';
+    const SQCLS = { start: 's-start', scene: 's-scene', choice: 's-choice', condition: 's-cond', ending: 's-end', note: 's-note' };
+    ['start', 'scene', 'choice', 'condition', 'ending', 'note'].forEach(function (k) {
+      html += '<button data-type="' + k + '"><span class="sq ' + SQCLS[k] + '"></span>新建' + TYPES[k].label + '</button>';
+    });
+    html += '<div class="sep"></div><button data-cmd="paste">粘贴到此处</button>';
+    menu.innerHTML = html;
+    document.body.appendChild(menu);
+
+    const mw = menu.offsetWidth, mh = menu.offsetHeight;
+    menu.style.left = Math.min(e.clientX, window.innerWidth - mw - 8) + 'px';
+    menu.style.top = Math.min(e.clientY, window.innerHeight - mh - 8) + 'px';
+
+    menu.addEventListener('click', function (ev) {
+      const b = ev.target.closest('button');
+      if (!b) return;
+      const type = b.getAttribute('data-type');
+      const cmd = b.getAttribute('data-cmd');
+      closeContextMenu();
+      if (type) {
+        addNodeAt(type, world.x - NODE_W / 2, world.y - 20);
+      } else if (cmd === 'paste') {
+        if (clipboard) pasteNodes(world);
+        else toast('剪贴板是空的');
+      }
+    });
+
+    ctxMenu = menu;
+  }
+
+  let clipboard = null;
+
+  function copySelected() {
+    const ns = selectedNodes();
+    if (!ns.length) return;
+    clipboard = JSON.parse(JSON.stringify(ns));
+    toast('已复制 ' + ns.length + ' 个节点');
+  }
+
+  function pasteNodes(world) {
+    if (!clipboard || !clipboard.length) return;
+    const minX = Math.min.apply(null, clipboard.map((n) => n.x));
+    const minY = Math.min.apply(null, clipboard.map((n) => n.y));
+    const map = {};
+    const created = [];
+    clipboard.forEach(function (src) {
+      const copy = JSON.parse(JSON.stringify(src));
+      copy.id = uid('n');
+      copy.x = Math.round(src.x - minX + (world ? world.x : minX));
+      copy.y = Math.round(src.y - minY + (world ? world.y : minY));
+      copy.options = (copy.options || []).map((o) => ({ id: uid('o'), text: o.text }));
+      map[src.id] = copy;
+      S.doc.nodes.push(copy);
+      created.push(copy.id);
+    });
+    S.sel = new Set(created);
+    S.selEdgeId = null;
+    render();
+    commitNow();
+  }
+
+  /* ============================ 轻提示 ============================ */
+
+  let toastEl = null;
+  let toastTimer = null;
+
+  function toast(msg) {
+    if (toastEl) { toastEl.remove(); toastEl = null; }
+    if (toastTimer) clearTimeout(toastTimer);
+    const t = document.createElement('div');
+    t.className = 'toast';
+    t.textContent = msg;
+    document.body.appendChild(t);
+    toastEl = t;
+    toastTimer = setTimeout(function () {
+      t.classList.add('out');
+      setTimeout(() => t.remove(), 200);
+      if (toastEl === t) toastEl = null;
+    }, 1900);
+  }
+
+  /* ============================ 弹窗基座 ============================ */
+
+  function openModal(opts) {
+    const backdrop = document.createElement('div');
+    backdrop.className = 'modal-backdrop';
+    const footer = opts.footer
+      ? '<div class="modal-foot">' + opts.footer + '</div>'
+      : '';
+    backdrop.innerHTML =
+      '<div class="modal' + (opts.wide ? ' wide' : '') + '">' +
+        '<div class="modal-head">' +
+          '<h3>' + esc(opts.title || '') + '</h3>' +
+          '<button class="modal-x" data-close title="关闭 (Esc)">✕</button>' +
+        '</div>' +
+        '<div class="modal-body">' + (opts.body || '') + '</div>' +
+        footer +
+      '</div>';
+
+    const modal = backdrop.firstChild;
+    function close() {
+      backdrop.remove();
+      if (opts.onClose) opts.onClose();
+    }
+    backdrop.addEventListener('click', function (e) {
+      if (e.target === backdrop) return close();
+      const x = e.target.closest ? e.target.closest('[data-close]') : null;
+      if (x) close();
+    });
+    el.modalRoot.appendChild(backdrop);
+    if (opts.onMount) opts.onMount(modal, close);
+    return { modal: modal, close: close };
+  }
+
+  function showConfirm(text, okText, onOk) {
+    const ref = openModal({
+      title: '确认',
+      body: '<div style="font-size:12.5px;line-height:1.8;color:#b7c4d3">' + esc(text) + '</div>',
+      footer: '<div class="grow"></div><button class="btn" data-close>取消</button>' +
+        '<button class="btn" id="cf-ok" style="background:rgba(255,95,122,.14);color:#ff8fa3">' + esc(okText || '确定') + '</button>'
+    });
+    ref.modal.querySelector('#cf-ok').addEventListener('click', function () {
+      ref.close();
+      onOk();
+    });
+  }
+
+  /* ============================ 剧情预览 ============================ */
+
+  function findStartNode() {
+    const starts = S.doc.nodes.filter((n) => n.type === 'start');
+    if (starts.length) return starts[0];
+    const withIn = new Set(S.doc.edges.map((e) => e.to));
+    const roots = S.doc.nodes.filter((n) => !withIn.has(n.id));
+    return roots[0] || S.doc.nodes[0] || null;
+  }
+
+  function outEdgeOf(node, port) {
+    return S.doc.edges.filter((e) => e.from === node.id && e.fromPort === port)[0] || null;
+  }
+
+  function openPreview() {
+    const start = findStartNode();
+    if (!start) { toast('剧本里还没有节点'); return; }
+
+    const ref = openModal({
+      title: '剧情预览',
+      wide: true,
+      body: '<div class="pv" id="pv"></div>',
+      footer:
+        '<span class="pv-note">只读预览，不改动画布</span>' +
+        '<div class="grow"></div>' +
+        '<button class="btn" id="pv-back">← 上一步</button>' +
+        '<button class="btn" id="pv-restart">重新开始</button>'
+    });
+
+    const pv = ref.modal.querySelector('#pv');
+    let cur = start;
+    let trail = [];
+    let backStack = [];
+    let values = Object.fromEntries((S.doc.variables||[]).map(v=>[v.id,v.initial]));
+
+    function restart(carry=false){
+      cur=start; trail=[]; backStack=[];
+      if(!carry)values=Object.fromEntries(S.doc.variables.map(v=>[v.id,v.initial]));
+      if(cur.type==='ending')applyEffects(cur.effects,values);
+      paint();
+    }
+    function paint() {
+      const n = cur;
+      const crumbs = trail.concat([titleOf(n)]);
+      let h = '<div class="pv-crumbs">' + crumbs.map((c) => '<span>' + esc(c) + '</span>').join('<i>›</i>') + '</div>';
+      const text = textBlock('pv-text', n.text);
+      const card = (n.type === 'ending' ? '<div class="pv-end-mark">END</div>' : '') +
+        textBlock('pv-speaker', n.speaker) + textBlock('pv-title', n.title) + text;
+      if (card) h += '<div class="pv-card' + (text ? '' : ' compact') + '">' + card + '</div>';
+
+      if((S.doc.variables||[]).length) h+='<div class="pv-vars"><b>变量</b>'+(S.doc.variables||[]).map(v=>'<span>'+esc(v.name)+'：'+(v.type==='boolean'?(values[v.id]?'是':'否'):Number(values[v.id]||0))+'</span>').join('')+'</div>';
+
+
+      if (n.type === 'ending') {
+        const e = n.hasOut ? outEdgeOf(n, 'out') : null;
+        h += '<div class="pv-actions">' +
+          (e ? '<button class="btn accent" data-pv="next">继续 → ' + esc(titleOf(nodeById(e.to))) + '</button>' : '') +
+          (n.hasOut && !e ? '<span class="ph">后续出口还没有连接</span>' : '') +
+          (S.doc.variables.length?'<button class="btn" data-pv="carry">继承变量开始下一周目</button>':'')+
+          '<button class="btn' + (e ? '' : ' accent') + '" data-pv="restart">重新开始</button></div>';
+      } else if (n.type === 'choice' || n.type === 'condition') {
+        h += '<div class="pv-choices">';
+        const conditions=n.type==='condition'?conditionExpressions(n):[];
+        const conditionValue=n.type==='condition'&&conditions.length?conditionsPass(conditions,values):null;
+        if(n.type==='condition'&&conditions.length){h+='<div class="pv-condition-result">'+conditions.map(expressionText).map(esc).join(' 并且 ')+' → <b>'+(conditionValue?'满足':'不满足')+'</b></div>';}
+        outPorts(n).forEach(function (p) {
+          const e = outEdgeOf(n, p.port);
+          const to = e ? nodeById(e.to) : null;
+          const option=n.type==='choice'?(n.options||[]).find(o=>o.id===p.port):null;
+          const allowed=n.type!=='choice'||!option||conditionsPass(option.conditions||[],values);
+          const picked=n.type==='condition'&&conditions.length ? (p.port===(conditionValue?'yes':'no')) : true;
+          const canGo=!!e&&allowed&&picked;
+          h += '<button class="pv-choice' + (canGo ? '' : ' dead') + '" data-pv="go" data-port="' + esc(p.port) + '"' + (canGo ? '' : ' disabled') + '>' +
+            '<span class="pv-choice-label">'+(option?choiceLabel(option,p.label||'继续'):esc(p.label||'继续'))+'</span>'+
+
+
+            '<span class="pv-choice-go">' + (!e?'未连接':!allowed?'条件不满足':!picked?'条件结果未选中':'→ '+esc(titleOf(to))) + '</span>' +
+            '</button>';
+        });
+        h += '</div>';
+      } else {
+        const e = outEdgeOf(n, 'out');
+        h += '<div class="pv-actions">' +
+          (e ? '<button class="btn accent" data-pv="next">继续 →</button>'
+             : '<span class="ph">这里是死路，后面没有接任何节点</span>') +
+          '</div>';
+      }
+      pv.innerHTML = h;
+      ref.modal.querySelector('#pv-back').disabled = backStack.length === 0;
+    }
+
+    function go(id,effects) {
+      const to = nodeById(id);
+      if (!to) return;
+      backStack.push({ id: cur.id, trail: trail.slice(), values: Object.assign({},values) });
+      trail.push(titleOf(cur));
+      applyEffects(effects,values); cur = to;
+      if(cur.type==='ending')applyEffects(cur.effects,values);
+      paint();
+    }
+
+    pv.addEventListener('click', function (e) {
+      const b = e.target.closest ? e.target.closest('[data-pv]') : null;
+      if (!b) return;
+      const cmd = b.getAttribute('data-pv');
+      if (cmd === 'go') {
+        const port=b.getAttribute('data-port'), e2 = outEdgeOf(cur, port);
+        if(cur.type==='choice'){
+          const option=(cur.options||[]).find(o=>o.id===port);
+          if(option&&e2&&conditionsPass(option.conditions||[],values))go(e2.to,option.effects);
+          return;
+        }
+        if(cur.type==='condition'&&conditionExpressions(cur).length&&port!==(conditionsPass(conditionExpressions(cur),values)?'yes':'no'))return;
+        if (e2) go(e2.to);
+      } else if (cmd === 'next') {
+        const e2 = outEdgeOf(cur, 'out');
+        if(e2)go(e2.to);
+      } else if(cmd==='carry')restart(true);
+      else if (cmd === 'restart') {
+      restart();
+      }
+    });
+
+    ref.modal.querySelector('#pv-back').addEventListener('click', function () {
+      const prev = backStack.pop();
+      if (!prev) return;
+      cur = nodeById(prev.id) || start;
+      trail = prev.trail;
+      values=prev.values||values;
+      paint();
+    });
+
+    ref.modal.querySelector('#pv-restart').addEventListener('click', function () {
+      restart();
+    });
+
+    restart();
+  }
+
+  /* ============================ 结构检查 ============================ */
+
+  function collectIssues() {
+    const issues = [];
+    const nodes = S.doc.nodes;
+    if (!nodes.length) {
+      issues.push({ level: 'error', text: '画布是空的，先加一个「起点」节点', nodeId: null });
+      return issues;
+    }
+
+    const starts = nodes.filter((n) => n.type === 'start');
+    if (!starts.length) issues.push({ level: 'warn', text: '没有「起点」类型的节点，预览时只能靠猜测找入口', nodeId: null });
+    if (starts.length > 1) issues.push({ level: 'warn', text: '有 ' + starts.length + ' 个起点节点，确认不是重复', nodeId: null });
+
+    nodes.forEach(function (n) {
+      if (n.type === 'note' || (n.type === 'ending' && !n.hasOut)) return;
+      const ports = outPorts(n);
+      if (!ports.length) return;
+      const missing = ports.filter((p) => !outEdgeOf(n, p.port));
+      if (missing.length === ports.length) {
+        issues.push({ level: 'error', text: '「' + titleOf(n) + '」没有任何后续连线（死路）', nodeId: n.id });
+      } else if (missing.length) {
+        const names = missing.map((p) => p.label || '默认出口').join('、');
+        issues.push({
+          level: 'warn',
+          text: '「' + titleOf(n) + '」有 ' + missing.length + ' 个分支没接：' + names,
+          nodeId: n.id
+        });
+      }
+    });
+
+    const root = starts[0] || findStartNode();
+    if (root) {
+      const reach = new Set([root.id]);
+      const q = [root.id];
+      let guard = 0;
+      while (q.length && guard++ < nodes.length * 8 + 100) {
+        const id = q.shift();
+        S.doc.edges.forEach(function (e) {
+          if (e.from === id && !reach.has(e.to)) { reach.add(e.to); q.push(e.to); }
+        });
+      }
+      nodes.forEach(function (n) {
+        if (!reach.has(n.id)) {
+          issues.push({ level: 'warn', text: '「' + titleOf(n) + '」从起点走不到（孤立节点）', nodeId: n.id });
+        }
+      });
+    }
+
+    if (!nodes.some((n) => n.type === 'ending')) {
+      issues.push({ level: 'warn', text: '还没有结局节点，分支会一直悬着', nodeId: null });
+    }
+
+    return issues;
+  }
+
+  function openCheck() {
+    const issues = collectIssues();
+    const errors = issues.filter((i) => i.level === 'error').length;
+    const body = issues.length
+      ? '<div class="issues">' + issues.map(function (it) {
+          return '<div class="issue ' + it.level + '" data-node="' + esc(it.nodeId || '') + '">' +
+            '<span class="lv">' + (it.level === 'error' ? '错误' : '提醒') + '</span>' +
+            '<span class="tx">' + esc(it.text) + '</span>' +
+            (it.nodeId ? '<span class="go">定位 →</span>' : '') +
+            '</div>';
+        }).join('') + '</div>'
+      : '<div class="issues"><div class="empty">没发现问题，所有分支都接上了。</div></div>';
+
+    const ref = openModal({
+      title: '结构检查 · ' + (issues.length ? issues.length + ' 项（' + errors + ' 个错误）' : '通过'),
+      body: body,
+      footer: '<span class="pv-note">点条目可以定位到对应节点</span><div class="grow"></div><button class="btn" data-close>知道了</button>'
+    });
+
+    ref.modal.addEventListener('click', function (e) {
+      const it = e.target.closest ? e.target.closest('.issue') : null;
+      if (!it) return;
+      const id = it.getAttribute('data-node');
+      if (!id) return;
+      S.sel = new Set([id]);
+      S.selEdgeId = null;
+      render();
+      centerOn(id);
+      ref.close();
+    });
+  }
+
+  /* ====================== 整图导出：共用矢量绘制指令 ====================== */
+
+  function hexAlpha(hex, a) {
+    const h = String(hex || '#7c9cff').replace('#', '');
+    const full = h.length === 3 ? h.split('').map((c) => c + c).join('') : h;
+    const r = parseInt(full.slice(0, 2), 16) || 0;
+    const g = parseInt(full.slice(2, 4), 16) || 0;
+    const b = parseInt(full.slice(4, 6), 16) || 0;
+    return 'rgba(' + r + ',' + g + ',' + b + ',' + a + ')';
+  }
+
+  function roundRectPath(ctx, x, y, w, h, r) {
+    const rr = Math.max(0, Math.min(r, w / 2, h / 2));
+    ctx.beginPath();
+    ctx.moveTo(x + rr, y);
+    ctx.arcTo(x + w, y, x + w, y + h, rr);
+    ctx.arcTo(x + w, y + h, x, y + h, rr);
+    ctx.arcTo(x, y + h, x, y, rr);
+    ctx.arcTo(x, y, x + w, y, rr);
+    ctx.closePath();
+  }
+
+  function clipText(ctx, text, maxW) {
+    const s = String(text);
+    if (maxW <= 0) return '';
+    if (ctx.measureText(s).width <= maxW) return s;
+    const chars = Array.from(s);
+    let lo = 0, hi = chars.length;
+    while (lo + 1 < hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      if (ctx.measureText(chars.slice(0, mid).join('') + '…').width <= maxW) lo = mid;
+      else hi = mid;
+    }
+    return chars.slice(0, lo).join('') + '…';
+  }
+
+  // 按页面实际排版提取每一行。手工按字符宽度换行会在中英文混排时截掉末行。
+  function eachPrintedLine(block, scale, emit) {
+    const range = document.createRange();
+    const top = block.getBoundingClientRect().top;
+    const lineHeight = parseFloat(getComputedStyle(block).lineHeight) || 18;
+    for (const node of block.childNodes) {
+      if (node.nodeType !== Node.TEXT_NODE) continue; // <br> 已体现在后面文字的坐标中
+      const str = node.data;
+      const middle = i => {
+        range.setStart(node, i);
+        range.setEnd(node, i + 1);
+        const r = range.getBoundingClientRect();
+        return ((r.top + r.bottom) / 2 - top) / scale;
+      };
+      for (let start = 0; start < str.length;) {
+        const y = middle(start);
+        let lo = start, hi = str.length;
+        while (lo + 1 < hi) {
+          const mid = Math.floor((lo + hi) / 2);
+          if (middle(mid) < y + lineHeight * 0.5) lo = mid;
+          else hi = mid;
+        }
+        const line = str.slice(start, hi).replace(/[\t\n\r ]+/g, ' ').trim();
+        if (line) emit(line, y);
+        start = hi;
+      }
+    }
+  }
+
+  function imageScene() {
+    const nodes = S.doc.nodes.filter((n) => nodeEl(n.id));
+    if (!nodes.length) return null;
+    const viewScale = S.view.scale || 1;
+    const family = getComputedStyle(document.body).fontFamily || 'sans-serif';
+    const measure = document.createElement('canvas').getContext('2d');
+    const PAD = 56, HEAD = 94;
+    const routes = edgeRoutes();
+    const box = boundsOf(nodes, routes);
+    const title = S.doc.title || '未命名剧本';
+    const sub = nodes.length + ' 个节点 · ' + routes.length + ' 条连线' +
+      (S.doc.author ? ' · ' + S.doc.author : '') + ' · Branch Studio 导出';
+    measure.font = '600 21px ' + family;
+    const titleWidth = measure.measureText(title).width;
+    measure.font = '400 11.5px ' + family;
+    const contentW = Math.max(box.w, titleWidth, measure.measureText(sub).width);
+    const scene = {
+      x: Math.floor(box.x) - PAD, y: Math.floor(box.y) - PAD - HEAD,
+      w: Math.ceil(box.x + contentW) - Math.floor(box.x) + PAD * 2,
+      h: Math.ceil(box.y + box.h) - Math.floor(box.y) + PAD * 2 + HEAD,
+      family, title, name: safeFileName(title), count: nodes.length, layers: []
+    };
+    if (![scene.x, scene.y, scene.w, scene.h].every(Number.isFinite)) throw new Error('节点坐标无效');
+    let items;
+    function layer(x, y, w, h) {
+      items = [];
+      scene.layers.push({ x, y, w, h, items });
+    }
+    function rect(x, y, w, h, r, fill, stroke, dash) {
+      items.push({ kind: 'rect', x, y, w, h, r, fill, stroke, dash });
+    }
+    function path(d, stroke, sw = 1, dash, fill) {
+      items.push({ kind: 'path', d, stroke, sw, dash, fill });
+    }
+    function rule(x, y, width) {
+      path('M ' + x + ' ' + y + ' h ' + width, 'rgba(255,255,255,0.06)');
+    }
+    function text(value, x, cy, size, fill, weight = 400, center = false, maxWidth) {
+      if (!value) return;
+      if (maxWidth !== undefined) {
+        measure.font = weight + ' ' + size + 'px ' + family;
+        value = clipText(measure, value, maxWidth);
+      }
+      items.push({ kind: 'text', value, x, y: cy + size * 0.35, size, weight, fill, center });
+    }
+
+    const left = box.x - 6;
+    layer(left, scene.y, contentW + 12, HEAD);
+    text(title, left, scene.y + 43, 21, '#eef3fa', 600);
+    text(sub, left, scene.y + 68, 11.5, '#98a6ba');
+    rule(left, scene.y + HEAD - 12, contentW + 12);
+
+    routes.forEach(function ({ b, d, mid: m, back, label, points }) {
+      measure.font = '400 10px ' + family;
+      const tw = label ? measure.measureText(label).width + 10 : 0;
+      const xs = points.map(p => p.x).concat(m.x - tw / 2, m.x + tw / 2);
+      const ys = points.map(p => p.y).concat(m.y - 15, m.y);
+      const x = Math.min(...xs), y = Math.min(...ys);
+      layer(x - 12, y - 6, Math.max(...xs) - x + 24, Math.max(...ys) - y + 12);
+      const ink = back ? '#bb9aeb' : '#8091ab';
+      path(d, ink, back ? 1.8 : 1.3, back ? [8, 5] : null);
+      path(S.doc.vertical ? `M ${b.x} ${b.y-1.5} l -4.2 -9 h 8.4 Z` : `M ${b.x - 1.5} ${b.y} l -9 -4.2 v 8.4 Z`, null, 1, null, ink);
+      if (label) {
+        rect(m.x - tw / 2, m.y - 15, tw, 15, 5, '#0f151d', '#27303c');
+        text(label, m.x, m.y - 7.5, 10, back ? '#d3b5ff' : '#adbed4', 400, true);
+      }
+    });
+
+    // 节点
+    nodes.forEach(function (n) {
+      const ne = nodeEl(n.id);
+      if (!ne) return;
+      const t = TYPES[n.type] || TYPES.scene;
+      const nr = ne.getBoundingClientRect();
+      const w = ne.offsetWidth;
+      const h = ne.offsetHeight;
+      const X = n.x;
+      const Y = n.y;
+
+      function local(elx) {
+        const r = elx.getBoundingClientRect();
+        return {
+          x: X + (r.left - nr.left) / viewScale,
+          y: Y + (r.top - nr.top) / viewScale,
+          w: r.width / viewScale,
+          h: r.height / viewScale
+        };
+      }
+
+      function centerY(lb) {
+        return lb.y + lb.h / 2;
+      }
+
+      layer(X - 8, Y - 2, w + 16, h + 4);
+      rect(X + 0.5, Y + 0.5, w - 1, h - 1, 10, 'card', '#2e3a4b', n.type === 'note' ? [5, 4] : null);
+      rect(X - 1, Y + 14, 3, Math.max(8, h - 28), 1.5, hexAlpha(t.color, 0.85));
+
+      // 头部：图标 / 标题 / 类型角标
+      const gEl = ne.querySelector('.glyph');
+      if (gEl) {
+        const gb = local(gEl);
+        rect(gb.x, gb.y, gb.w, gb.h, 6, hexAlpha(t.color, 0.2));
+        text(gEl.textContent.trim(), gb.x + gb.w / 2, centerY(gb), 10, t.color, 700, true);
+      }
+
+      const tEl = ne.querySelector('.node-title');
+      if (tEl) {
+        const tb = local(tEl);
+        text(tEl.textContent.trim(), tb.x, centerY(tb), 12.5, '#eef3fa', 600, false, tb.w);
+      }
+
+      const tagEl = ne.querySelector('.node-tag');
+      if (tagEl) {
+        const gb = local(tagEl);
+        rect(gb.x, gb.y, gb.w, gb.h, 5, hexAlpha(t.color, 0.12));
+        text(tagEl.textContent.trim(), gb.x + gb.w / 2, centerY(gb), 9.5, t.color, 400, true);
+      }
+
+      const bodyEl = ne.querySelector('.node-body');
+      if (bodyEl) rule(X + 1, local(bodyEl).y, local(bodyEl).w);
+
+      // 只有说话人、没有台词时，也要画出实际占据这一行的名字。
+      const speakerEl = ne.querySelector('.speaker');
+      if (speakerEl) {
+        const sb = local(speakerEl);
+        rect(sb.x, sb.y, sb.w, sb.h, 5, hexAlpha(t.color, 0.14));
+        text(speakerEl.textContent.trim(), sb.x + 7, centerY(sb), 10.5, t.color, 600, false, sb.w - 14);
+      }
+
+      // 正文
+      const textEl = ne.querySelector('.node-text');
+      if (textEl) {
+        const cs = getComputedStyle(textEl);
+        const tb = local(textEl);
+        const fs = parseFloat(cs.fontSize) || 11.5;
+        eachPrintedLine(textEl, viewScale, (line, y) => {
+          text(line, tb.x, tb.y + y, fs, n.type === 'ending' ? '#edbdd0' : '#c3cfdf');
+        });
+      }
+
+      // 选项行
+      const optsBox = ne.querySelector('.opts');
+      ne.querySelectorAll(':scope > .effect-stack .opt-effect').forEach(b=>{const r=local(b),cs=getComputedStyle(b);rect(r.x,r.y,r.w,r.h,5,cs.backgroundColor,cs.borderColor);text(b.textContent,r.x+r.w/2,centerY(r),9.5,cs.color,600,true);});
+      ne.querySelectorAll('.node-conditions .choice-predicate').forEach(badge=>{const bb=local(badge),cs=getComputedStyle(badge);rect(bb.x,bb.y,bb.w,bb.h,5,cs.backgroundColor,cs.borderColor);text(badge.textContent.trim(),bb.x+6,centerY(bb),9.5,cs.color,600);});
+      const optEls = Array.prototype.slice.call(ne.querySelectorAll('.opt'));
+      if (optsBox && optEls.length) {
+        rule(X + 1, local(optsBox).y, w - 2);
+
+        optEls.forEach(function (oe) {
+          const rb = local(oe);
+          const unlinked = oe.classList.contains('unlinked');
+
+          const idxEl = oe.querySelector('.opt-idx');
+          if (idxEl) {
+            const ib = local(idxEl);
+            text(idxEl.textContent.trim(), ib.x + ib.w / 2, centerY(ib), 10.5, '#8eacff', 600, true);
+          }
+
+          const txtEl = oe.querySelector('.opt-text');
+          if (txtEl) {
+            const labelEl=txtEl.querySelector('.choice-title,.condition-title')||txtEl,cb=local(labelEl);
+            const mainEl=txtEl.querySelector('.condition-outcome');
+            if(mainEl){const mb=local(mainEl);const label=(mainEl.textContent||'').trim();const cs=getComputedStyle(mainEl);rect(mb.x,mb.y,mb.w,mb.h,5,cs.backgroundColor,cs.borderColor);text(label,mb.x+mb.w/2,centerY(mb),10,cs.color,700,true);}
+            txtEl.querySelectorAll('.opt-effect,.choice-predicate').forEach(badge=>{const bb=local(badge),cs=getComputedStyle(badge);rect(bb.x,bb.y,bb.w,bb.h,5,cs.backgroundColor,cs.borderColor);text(badge.textContent.trim(),bb.x+bb.w/2,centerY(bb),9.5,cs.color,600,true);});
+            if(!mainEl)eachPrintedLine(labelEl, viewScale, (line, y) => {
+              text(line, cb.x, cb.y + y, 12, unlinked ? '#94a2b6' : '#d0dcec');
+            });
+          }
+          if (oe !== optEls[optEls.length - 1]) {
+            if (S.doc.vertical) path(`M ${rb.x+rb.w} ${rb.y} v ${rb.h}`, '#27303c', 1);
+            else rule(X + 1, rb.y + rb.h, w - 2);
+          }
+        });
+      }
+
+      // 端口小圆点
+      ne.querySelectorAll('.port').forEach(function (pe) {
+        const pb = local(pe);
+        items.push({ kind: 'circle', x: pb.x + pb.w / 2, y: centerY(pb), r: 3.6,
+          fill: '#161d27', stroke: hexAlpha(t.color, 0.8), sw: 1.3 });
+      });
+    });
+    return scene;
+  }
+
+  // 纯 SVG：保留可选中的文字和原始曲线，不嵌位图、HTML 或外部资源。
+  function svgImage(scene) {
+    const { x, y, w, h } = scene;
+    const xml = value => esc(String(value).replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\ud800-\udfff\ufffe\uffff]/gu, '\ufffd'));
+    const num = value => Math.round(value * 1000) / 1000;
+    const bg = `x="${x}" y="${y}" width="${w}" height="${h}"`;
+    function paint(key, color) {
+      if (color === 'card') return 'fill="url(#card)"';
+      const alpha = /^rgba\((\d+,\d+,\d+),([\d.]+)\)$/.exec(color);
+      return alpha ? `${key}="rgb(${alpha[1]})" ${key}-opacity="${alpha[2]}"` : `${key}="${color || 'none'}"`;
+    }
+    const lines = [
+      '<?xml version="1.0" encoding="UTF-8"?>',
+      `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="${x} ${y} ${w} ${h}" font-family="${xml(scene.family)}" text-rendering="geometricPrecision">`,
+      `<title>${xml(scene.title)}</title>`,
+      '<defs><linearGradient id="card" x1="0" x2="0" y1="0" y2="1"><stop stop-color="#1b2330"/><stop offset="1" stop-color="#161d27"/></linearGradient>',
+      `<pattern id="grid" patternUnits="userSpaceOnUse" x="${-GRID/2}" y="${-GRID/2}" width="${GRID}" height="${GRID}" viewBox="${-GRID/2} ${-GRID/2} ${GRID} ${GRID}">`,
+      '<rect x="-0.7" y="-0.7" width="1.4" height="1.4" fill="#fff" fill-opacity="0.055"/></pattern></defs>',
+      `<rect ${bg} fill="#0d1117"/><rect ${bg} fill="url(#grid)"/>`
+    ];
+    for (const layer of scene.layers) {
+      lines.push('<g>');
+      for (const item of layer.items) {
+        const px = num(item.x), py = num(item.y);
+        let style = paint('fill', item.fill);
+        if (item.stroke) style += ` ${paint('stroke', item.stroke)} stroke-width="${item.sw || 1}"`;
+        if (item.dash) style += ` stroke-dasharray="${item.dash.join(' ')}"`;
+        switch (item.kind) {
+          case 'text':
+            lines.push(`<text x="${px}" y="${py}" font-size="${item.size}" font-weight="${item.weight}" text-anchor="${item.center ? 'middle' : 'start'}" ${style}>${xml(item.value)}</text>`);
+            break;
+          case 'rect':
+            lines.push(`<rect x="${px}" y="${py}" width="${num(item.w)}" height="${num(item.h)}" rx="${item.r}" ${style}/>`);
+            break;
+          case 'circle':
+            lines.push(`<circle cx="${px}" cy="${py}" r="${item.r}" ${style}/>`);
+            break;
+          case 'path':
+            lines.push(`<path d="${xml(item.d)}" ${style}/>`);
+            break;
+        }
+      }
+      lines.push('</g>');
+    }
+    lines.push('</svg>');
+    return new Blob([lines.join('\n')], { type: 'image/svg+xml;charset=utf-8' });
+  }
+
+  // 每块都直接以目标像素密度绘制。tx / ty 是输出像素坐标，不是视口坐标。
+  function paintImage(ctx, scene, k, tx, ty) {
+    const { width, height } = ctx.canvas;
+    const left = scene.x + tx / k, top = scene.y + ty / k;
+    const right = left + width / k, bottom = top + height / k;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.fillStyle = '#0d1117';
+    ctx.fillRect(0, 0, width, height);
+    ctx.setTransform(k, 0, 0, k, -scene.x * k - tx, -scene.y * k - ty);
+    ctx.fillStyle = 'rgba(255,255,255,0.055)';
+    for (let y = Math.floor(top / GRID) * GRID; y < bottom + 1; y += GRID) {
+      for (let x = Math.floor(left / GRID) * GRID; x < right + 1; x += GRID) {
+        ctx.fillRect(x - 0.7, y - 0.7, 1.4, 1.4);
+      }
+    }
+    ctx.textBaseline = 'alphabetic';
+    if ('textRendering' in ctx) ctx.textRendering = 'geometricPrecision';
+    for (const layer of scene.layers) {
+      if (layer.x > right || layer.y > bottom || layer.x + layer.w < left || layer.y + layer.h < top) continue;
+      for (const item of layer.items) {
+        const { x, y, w, h, r } = item;
+        if (item.fill === 'card') {
+          const gradient = ctx.createLinearGradient(0, y, 0, y + h);
+          gradient.addColorStop(0, '#1b2330');
+          gradient.addColorStop(1, '#161d27');
+          ctx.fillStyle = gradient;
+        } else if (item.fill) ctx.fillStyle = item.fill;
+        if (item.kind === 'text') {
+          ctx.font = `${item.weight} ${item.size}px ${scene.family}`;
+          ctx.textAlign = item.center ? 'center' : 'left';
+          ctx.fillText(item.value, x, y);
+          continue;
+        }
+        let shape;
+        if (item.kind === 'path') {
+          shape = new Path2D(item.d);
+        } else if (item.kind === 'circle') {
+          ctx.beginPath();
+          ctx.arc(x, y, r, 0, Math.PI * 2);
+        } else {
+          roundRectPath(ctx, x, y, w, h, r);
+        }
+        if (item.fill) shape ? ctx.fill(shape) : ctx.fill();
+        if (item.stroke) {
+          ctx.strokeStyle = item.stroke;
+          ctx.lineWidth = item.sw || 1;
+          if (item.dash) ctx.setLineDash(item.dash);
+          shape ? ctx.stroke(shape) : ctx.stroke();
+          if (item.dash) ctx.setLineDash([]);
+        }
+      }
+    }
+  }
+
+  function pngPlan(scene, k) {
+    const w = scene.w * k, h = scene.h * k;
+    const tiled = w > 16384 || h > 16384 || w * h > 24000000;
+    let error = '';
+    if (Math.max(w, h) > 250000 || w * h > 200000000) {
+      error = '这档超过单边 25 万或总计 2 亿像素。请改用 SVG，或选择较低倍数。';
+    } else if (tiled && typeof CompressionStream === 'undefined') {
+      error = '当前浏览器不支持超大 PNG 的分块编码。请改用 SVG 或更新浏览器。';
+    }
+    return { w, h, k, tiled, error };
+  }
+
+  // PNG 的每个数据块都需要长度、类型和 CRC。所有 IDAT 共用一个 zlib 流。
+  function pngChunk(type, data, table) {
+    const bytes = new Uint8Array(data.length + 12);
+    const view = new DataView(bytes.buffer);
+    view.setUint32(0, data.length);
+    for (let i = 0; i < 4; i++) bytes[4 + i] = type.charCodeAt(i);
+    bytes.set(data, 8);
+    let crc = 0xffffffff;
+    for (let i = 4; i < bytes.length - 4; i++) crc = table[(crc ^ bytes[i]) & 255] ^ (crc >>> 8);
+    view.setUint32(bytes.length - 4, crc ^ 0xffffffff);
+    return bytes;
+  }
+
+  // 超长图绕开单个 Canvas 的边长和面积限制。小块按行拼入同一张 PNG，
+  // 只保留当前条带和已压缩的数据；块边缘多画 4px 再裁掉，避免文字、虚线出现接缝。
+  async function tiledPNG(scene, { w, h, k }, progress) {
+    const table = Uint32Array.from({ length: 256 }, (_, i) => {
+      let c = i;
+      for (let bit = 0; bit < 8; bit++) c = (c >>> 1) ^ (c & 1 ? 0xedb88320 : 0);
+      return c;
+    });
+    const header = new Uint8Array(13);
+    const dims = new DataView(header.buffer);
+    dims.setUint32(0, w);
+    dims.setUint32(4, h);
+    header[8] = 8; header[9] = 2; // 8 位 RGB，不隔行
+    const parts = [new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]), pngChunk('IHDR', header, table)];
+    const tileW = Math.min(8192, w), pad = 4;
+    const bandH = Math.min(512, Math.floor(2097152 / w), h);
+    const cv = document.createElement('canvas');
+    cv.width = tileW + pad * 2;
+    cv.height = bandH + pad * 2;
+    const ctx = cv.getContext('2d', { alpha: false, willReadFrequently: true });
+    if (!ctx) throw new Error('无法创建绘图画布');
+    const stride = 1 + w * 3;
+    let y = 0;
+    const bands = new ReadableStream({
+      async pull(controller) {
+        const rows = Math.min(h - y, bandH);
+        const raw = new Uint8Array(stride * rows); // 每行第一个字节为 0（无滤波）
+        for (let x = 0; x < w; x += tileW) {
+          const cols = Math.min(tileW, w - x);
+          paintImage(ctx, scene, k, x - pad, y - pad);
+          if (ctx.isContextLost && ctx.isContextLost()) throw new Error('图片绘制中断');
+          const pixels = ctx.getImageData(pad, pad, cols, rows).data;
+          let src = 0;
+          for (let j = 0; j < rows; j++) {
+            let dest = stride * j + 1 + x * 3;
+            for (let col = 0; col < cols; col++, src += 4) {
+              raw[dest++] = pixels[src];
+              raw[dest++] = pixels[src + 1];
+              raw[dest++] = pixels[src + 2];
+            }
+          }
+        }
+        y += rows;
+        controller.enqueue(raw);
+        if (y === h) controller.close();
+        else {
+          await new Promise(resolve => setTimeout(resolve, 0));
+          progress(y / h);
+        }
+      }
+    });
+    try {
+      await bands.pipeThrough(new CompressionStream('deflate')).pipeTo(new WritableStream({
+        write(data) { parts.push(pngChunk('IDAT', data, table)); }
+      }));
+      parts.push(pngChunk('IEND', new Uint8Array(0), table));
+      return new Blob(parts, { type: 'image/png' });
+    } finally { cv.width = cv.height = 1; }
+  }
+
+  async function pngImage(scene, plan, progress) {
+    if (plan.error) throw new Error(plan.error);
+    if (plan.tiled) return tiledPNG(scene, plan, progress);
+    const cv = document.createElement('canvas');
+    cv.width = plan.w;
+    cv.height = plan.h;
+    try {
+      const ctx = cv.getContext('2d', { alpha: false });
+      if (!ctx) throw new Error('无法创建绘图画布');
+      paintImage(ctx, scene, plan.k, 0, 0);
+      const blob = await new Promise(resolve => cv.toBlob(resolve, 'image/png'));
+      if (blob && !(ctx.isContextLost && ctx.isContextLost())) return blob;
+    } finally { cv.width = cv.height = 1; }
+    if (typeof CompressionStream !== 'undefined') return tiledPNG(scene, plan, progress);
+    throw new Error('浏览器无法生成该尺寸的 PNG');
+  }
+
+  function openImageExport() {
+    if ($('#image-export')) return;
+    let scene;
+    try { scene = imageScene(); }
+    catch (err) { toast('读取剧情图失败：' + err.message); return; }
+    if (!scene) { toast('画布是空的，先加几个节点再导出'); return; }
+    const ref = openModal({
+      title: '导出整张剧情图 · ' + scene.count + ' 个节点',
+      body: '<div id="image-export">' +
+        '<section class="image-choice vector"><div><h4>SVG 矢量图 <span>推荐长图</span></h4>' +
+        '<p>用浏览器打开，放大看文字和连线依然清晰。</p></div>' +
+        '<button class="btn primary" id="save-svg">导出 SVG</button></section>' +
+        '<section class="image-choice"><div><h4>PNG 高清图片</h4>' +
+        '<p>适合分享或插入文档。倍数越高，文字越清晰，文件也越大。</p></div>' +
+        '<button class="btn accent" id="save-png">导出 PNG</button>' +
+        '<fieldset class="image-scales" aria-label="PNG 分辨率">' +
+        [1, 2, 3, 4].map(k => `<label><input type="radio" name="png-scale" value="${k}"${k === 3 ? ' checked' : ''}><span>${k}×</span></label>`).join('') +
+        '</fieldset><output class="image-size" aria-live="polite"></output></section>' +
+        '<div class="image-status" role="status"></div></div>',
+      footer: '<span class="image-dir"></span><div class="grow"></div><button class="btn" data-close>取消</button>'
+    });
+    const box = ref.modal;
+    box.setAttribute('role', 'dialog');
+    box.setAttribute('aria-label', '导出整张剧情图');
+    const svg = $('#save-svg', box), png = $('#save-png', box);
+    const scales = $('.image-scales', box), size = $('.image-size', box);
+    const status = $('.image-status', box), dir = $('.image-dir', box);
+    dir.textContent = dir.title = '保存到：' + Store.exportLabel();
+    let plan;
+    function refresh() {
+      plan = pngPlan(scene, Number($('input:checked', scales).value));
+      const notice = plan.error || (plan.tiled ? '分块绘制，保存为一张图' : '整图，不受画布缩放影响');
+      size.textContent = `${plan.w} × ${plan.h} 像素 · ${notice}`;
+      size.classList.toggle('warn', !!plan.error);
+      png.disabled = !!plan.error;
+    }
+    scales.addEventListener('change', refresh);
+    refresh();
+    async function save(vector) {
+      if (svg.disabled || (!vector && plan.error)) return;
+      const format = vector ? 'SVG' : 'PNG';
+      const name = scene.name + '.' + format.toLowerCase();
+      svg.disabled = png.disabled = scales.disabled = true;
+      const progress = ratio => {
+        if (!box.isConnected) throw new Error('已取消');
+        status.textContent = `正在绘制 ${format}…` + (ratio ? ' ' + Math.floor(ratio * 100) + '%' : '');
+      };
+      try {
+        progress(0);
+        await new Promise(resolve => setTimeout(resolve, 15));
+        if (!box.isConnected) return;
+        const blob = vector ? svgImage(scene) : await pngImage(scene, plan, progress);
+        if (!box.isConnected) return;
+        ref.close();
+        let saved;
+        try { saved = await Store.saveFile(name, { blob }); }
+        catch (_) { /* 文件夹权限失效时仍可直接下载 */ }
+        const label = vector ? 'SVG 矢量图' : `PNG（${plan.w} × ${plan.h}）`;
+        if (saved && saved.path) toast('已保存 ' + label + ' 到 ' + saved.path);
+        else { downloadBlob(blob, name); toast('已开始下载 ' + label); }
+      } catch (err) {
+        if (!box.isConnected) { toast('保存失败：' + err.message); return; }
+        status.textContent = '导出失败：' + err.message + (vector ? '' : '。可改用 SVG 或降低倍数。');
+        svg.disabled = scales.disabled = false;
+        refresh();
+      }
+    }
+    svg.addEventListener('click', () => save(true));
+    png.addEventListener('click', () => save(false));
+    svg.focus();
+  }
+
+  /* ============================ 文件：新建 / 示例 / 导入 / 导出 ============================ */
+
+  function setDoc(doc, opts) {
+    if (activeDrag) activeDrag.cancel();
+    opts = opts || {};
+    S.doc = normalizeDoc(doc);
+    S.sel = new Set();
+    S.selEdgeId = null;
+    render();
+    initHistory();
+    if (opts.fit !== false) fitView();
+    updateProjectLabel();
+    autosave();
+    if (opts.notice) toast(opts.notice);
+  }
+
+  /* 重名就自动加序号，免得列表里一堆「未命名剧本」分不清 */
+  function uniqueTitle(base) {
+    const used = {};
+    PROJ.list.forEach(function (p) { if (p && p.title) used[p.title] = true; });
+    if (!used[base]) return base;
+    let i = 2;
+    while (used[base + ' ' + i]) i++;
+    return base + ' ' + i;
+  }
+
+  /* 新建 / 载入示例 = 开一个新项目，不动当前项目 */
+  function newDocument() {
+    const d = blankDoc();
+    d.title = uniqueTitle(d.title || '未命名剧本');
+    createProject(d, '已新建「' + d.title + '」');
+  }
+
+  function loadDemo() {
+    const d = demoDoc();
+    d.title = uniqueTitle(d.title || '示例剧本');
+    createProject(d, '已载入「' + d.title + '」');
+  }
+
+  function safeFileName(s) {
+    return (s || '剧情分支').replace(/[\\/:*?"<>|]+/g, '_').slice(0, 60);
+  }
+
+  function blobToBase64(blob) {
+    return new Promise(function (res, rej) {
+      const fr = new FileReader();
+      fr.onload = function () {
+        const s = String(fr.result || '');
+        res(s.slice(s.indexOf(',') + 1));
+      };
+      fr.onerror = function () { rej(fr.error || new Error('读不出图片数据')); };
+      fr.readAsDataURL(blob);
+    });
+  }
+
+  async function downloadBlob(blob, name) {
+    if (Store.backend === 'host') await HOST.call('setDownloadFolder',{id:PROJ.id,folder:folderName(S.doc.title)}).catch(()=>{});
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(function () { URL.revokeObjectURL(url); }, 2000);
+  }
+
+  async function exportJSON() {
+    const text = JSON.stringify(projectFile(S.doc, PROJ.id), null, 2);
+    const name = safeFileName(S.doc.title) + '.json';
+    try {
+      const r = await Store.saveFile(name, { text: text });
+      if (r && r.path) {
+        toast('已保存到 ' + r.path);
+        return;
+      }
+    } catch (err) {
+      toast('存到文件夹失败，改用浏览器下载：' + (err && err.message ? err.message : ''));
+    }
+    downloadBlob(new Blob([text], { type: 'application/json;charset=utf-8' }), name);
+    toast('已导出 ' + name);
+  }
+
+  function importJSON(file) {
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = function () {
+      let doc = null;
+      try {
+        doc = normalizeDoc(JSON.parse(String(reader.result)));
+      } catch (err) {
+        toast('导入失败：' + (err && err.message ? err.message : '文件格式不对'));
+        return;
+      }
+      createProject(doc, '已导入「' + (doc.title || '未命名剧本') + '」');
+    };
+    reader.onerror = function () { toast('读取文件失败'); };
+    reader.readAsText(file, 'utf-8');
+  }
+
+  /* ============================ 键盘 ============================ */
+
+  function isTyping() {
+    const a = document.activeElement;
+    if (!a) return false;
+    const tag = a.tagName;
+    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || a.isContentEditable;
+  }
+
+  function onKeyDown(e) {
+    if ($('#image-export') && e.key !== 'Escape') return;
+    if (activeDrag) {
+      if (e.key === 'Escape') { e.preventDefault(); activeDrag.cancel(); }
+      return;
+    }
+    if (e.code === 'Space' && !isTyping()) {
+      S.spaceDown = true;
+      el.canvas.style.cursor = 'grab';
+    }
+
+    if (e.key === 'Escape') {
+      if (searchState.ref) { e.preventDefault(); closeNodeSearch(); return; }
+      closeContextMenu();
+      const backs = $$('.modal-backdrop');
+      if (backs.length) { backs[backs.length - 1].remove(); return; }
+      clearSelection();
+      return;
+    }
+
+    const mod = e.ctrlKey || e.metaKey;
+    if (mod && e.key.toLowerCase() === 'f') {
+      e.preventDefault();
+      openNodeSearch();
+      return;
+    }
+
+    if (isTyping()) return;
+
+    if (mod && e.key.toLowerCase() === 'z') {
+      e.preventDefault();
+      if (e.shiftKey) redo(); else undo();
+      return;
+    }
+    if (mod && e.key.toLowerCase() === 'y') { e.preventDefault(); redo(); return; }
+    if (mod && e.key.toLowerCase() === 'd') { e.preventDefault(); duplicateSelected(); return; }
+    if (mod && e.key.toLowerCase() === 'c') { e.preventDefault(); copySelected(); return; }
+    if (mod && e.key.toLowerCase() === 'v') { e.preventDefault(); pasteNodes(viewportCenterWorld()); return; }
+    if (mod && e.key.toLowerCase() === 'a') {
+      e.preventDefault();
+      S.sel = new Set(S.doc.nodes.map((n) => n.id));
+      S.selEdgeId = null;
+      renderNodes(); renderEdges(); renderInspector();
+      return;
+    }
+    if (mod && (e.key === '0' || e.key === ')' || e.key === '=')) {
+      e.preventDefault();
+      if (e.key === '=' || e.key === ')') zoomCenter(1.2); else fitView();
+      return;
+    }
+    if (mod && (e.key === '-' || e.key === '_')) { e.preventDefault(); zoomCenter(1 / 1.2); return; }
+
+    if (e.key === 'Delete' || e.key === 'Backspace') {
+      e.preventDefault();
+      deleteSelected();
+      return;
+    }
+    if (e.key === 'Enter' && S.sel.size === 1 && !S.selEdgeId) {
+      focusNodeTitle();
+    }
+  }
+
+  function onKeyUp(e) {
+    if (e.code === 'Space') {
+      S.spaceDown = false;
+      el.canvas.style.cursor = '';
+    }
+  }
+
+  /* ============================ 初始化 ============================ */
+
+  function cacheEls() {
+    el.canvas = $('#canvas');
+    el.world = $('#world');
+    el.nodes = $('#nodes');
+    el.edges = $('#edges');
+    el.edgeLayer = $('#edge-layer');
+    el.tempEdge = $('#temp-edge');
+    el.inspector = $('#inspector');
+    el.modalRoot = $('#modal-root');
+    el.fileInput = $('#file-input');
+    el.zoomLabel = $('#zoom-label');
+    el.statNodes = $('#stat-nodes');
+    el.statEdges = $('#stat-edges');
+    el.statSave = $('#stat-save');
+    el.statHint = $('#stat-hint');
+    el.btnUndo = $('#btn-undo');
+    el.btnRedo = $('#btn-redo');
+    el.btnFit = $('#btn-fit');
+    el.btnAuto = $('#btn-auto');
+    el.layoutMode = $('#layout-mode');
+    el.btnPreview = $('#btn-preview');
+    el.btnCheck = $('#btn-check');
+    el.btnImport = $('#btn-import');
+    el.btnExport = $('#btn-export');
+    el.btnExportPng = $('#btn-export-png');
+    el.btnHelp = $('#btn-help');
+    el.btnProjects = $('#btn-projects');
+    el.projName = $('#proj-name');
+    el.hint = $('#canvas-hint');
+  }
+
+  function bindEvents() {
+    el.canvas.addEventListener('pointerdown', onPointerDown);
+
+    el.canvas.addEventListener('wheel', function (e) {
+      e.preventDefault();
+      const factor = Math.exp(-e.deltaY * 0.0015);
+      zoomAt(e.clientX, e.clientY, factor);
+    }, { passive: false });
+
+    el.canvas.addEventListener('dblclick', function (e) {
+      if (e.ctrlKey || e.metaKey || e.shiftKey) return;
+      const nodeElm = e.target.closest ? e.target.closest('.node') : null;
+      if (nodeElm) {
+        selectNode(nodeElm.getAttribute('data-id'), false);
+        focusNodeTitle();
+        return;
+      }
+      const p = screenToWorld(e.clientX, e.clientY);
+      addNodeAt('scene', p.x - NODE_W / 2, p.y - 30);
+    });
+
+    el.canvas.addEventListener('contextmenu', function (e) {
+      e.preventDefault();
+      if (e.target.closest && e.target.closest('.node')) return;
+      openContextMenu(e, screenToWorld(e.clientX, e.clientY));
+    });
+
+    document.addEventListener('pointerdown', function (e) {
+      if (ctxMenu && !e.target.closest('.ctx-menu')) closeContextMenu();
+    }, true);
+
+    document.addEventListener('keydown', onKeyDown);
+    document.addEventListener('keyup', onKeyUp);
+
+    el.inspector.addEventListener('input', onInspectorInput);
+    el.inspector.addEventListener('change', onInspectorChange);
+    el.inspector.addEventListener('click', onInspectorClick);
+
+    el.btnUndo.addEventListener('click', undo);
+    el.btnRedo.addEventListener('click', redo);
+    el.btnFit.addEventListener('click', fitView);
+    $('#direction').onchange = function () {
+      if (commitTimer) commitNow();
+      S.doc.vertical = this.value === 'down';
+      render();
+      if (S.doc.nodes.some(n=>!n.fixed)) autoLayout();
+      else commitNow();
+    };
+    $('#connector').onchange = function () {
+      if (commitTimer) commitNow();
+      S.doc.elbow = this.value === 'elbow'; renderEdges(); commitNow();
+    };
+    el.btnAuto.addEventListener('click', function () { autoLayout(el.layoutMode ? el.layoutMode.value : 'smart'); });
+    el.btnPreview.addEventListener('click', openPreview);
+    el.btnCheck.addEventListener('click', openCheck);
+    el.btnImport.addEventListener('click', function () { el.fileInput.click(); });
+    el.btnExport.addEventListener('click', exportJSON);
+    el.btnExportPng.addEventListener('click', openImageExport);
+    el.btnHelp.addEventListener('click', openHelp);
+    if (el.btnProjects) {
+      el.btnProjects.addEventListener('click', function () { openProjects(); });
+    }
+
+    el.fileInput.addEventListener('change', function () {
+      const f = el.fileInput.files && el.fileInput.files[0];
+      importJSON(f);
+      el.fileInput.value = '';
+    });
+
+    $('#btn-zoom-in').addEventListener('click', function () { zoomCenter(1.2); });
+    $('#btn-zoom-out').addEventListener('click', function () { zoomCenter(1 / 1.2); });
+
+    $('#add-tools').addEventListener('click', function (e) {
+      const b = e.target.closest('[data-add]');
+      if (!b) return;
+      addNodeCentered(b.getAttribute('data-add'));
+    });
+
+    window.addEventListener('resize', function () {
+      if (activeDrag) activeDrag.refresh();
+      scheduleEdges();
+    });
+
+    window.addEventListener('beforeunload', function () {
+      try { localStorage.setItem(STORE_KEY, snapshot()); } catch (err) { /* 兜底备份 */ }
+      if (PROJ.id) {
+        try { Store.write(PROJ.id, S.doc); } catch (err) { /* 已经关了 */ }
+      }
+    });
+  }
+
+  async function boot() {
+    cacheEls();
+    bindEvents();
+
+    try {
+      await Store.init();
+    } catch (e) {
+      Store.backend = 'local';
+      if (window.__bs) window.__bs.hostError = 'init: ' + String((e && e.message) || e);
+      console.error('Store.init 失败', e);
+    }
+
+    let doc = null;
+    try {
+      await refreshProjects();
+      if (PROJ.list.length) {
+        let last = null;
+        try { last = await IDB.get('lastProject'); } catch (e) { last = null; }
+        let pick = PROJ.list[0];
+        for (let i = 0; i < PROJ.list.length; i++) {
+          if (PROJ.list[i].id === last) { pick = PROJ.list[i]; break; }
+        }
+        PROJ.id = pick.id;
+        doc = await Store.read(pick.id);
+      }
+    } catch (e) {
+      doc = null;
+    }
+
+    if (!doc) {
+      /* 第一次跑（或文件被删了）：把老版本那份接过来，没有就用示例 */
+      doc = takeLegacyDoc();
+      PROJ.id = newProjectId();
+      S.doc = doc;
+      try {
+        await Store.write(PROJ.id, doc);
+        await rememberProject();
+        await refreshProjects();
+      } catch (e) { /* 写不进去也先让人用 */ }
+    } else {
+      S.doc = doc;
+    }
+
+    render();
+    initHistory();
+    applyView();
+    updateProjectLabel();
+
+    requestAnimationFrame(function () {
+      fitView();
+      updateProjectLabel();
+      if (el.statSave) el.statSave.textContent = '已打开「' + (S.doc.title || '未命名剧本') + '」';
+    });
+    S.initialized = true;
+  }
+
+  function startApp() {
+    /* 排查用：把存储后端和上次的失败原因挂到 window 上 */
+  window.__bs = { backend: 'local', hostError: null };
+    boot().then(function () {
+      window.__bs.backend = Store.backend;
+      window.__bs.hostError = Store.hostError || null;
+      window.__bs.info = Store.info || null;
+    }).catch(function (err) {
+      window.__bs.hostError = 'boot: ' + String((err && err.message) || err);
+      console.error(err);
+      try {
+        S.doc = demoDoc();
+        render();
+        initHistory();
+        applyView();
+        fitView();
+        updateProjectLabel();
+      } catch (e) { /* 真的没救了 */ }
+    });
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', startApp);
+  } else {
+    startApp();
+  }
+
+  /* __CHUNK_MARK__ */
+
+})();

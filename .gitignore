@@ -1,0 +1,12 @@
+desktop/sdk/
+dist/
+*.exe
+*.dll
+*.pfx
+*.pem
+*.key
+.env*
+.check*/
+projects/
+BranchStudio-data/
+*.json

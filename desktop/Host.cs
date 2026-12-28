@@ -1,0 +1,921 @@
+// 剧情分支编辑器 · 独立程序外壳（WinForms + WebView2）
+// 页面资源全部内嵌在 exe 里，通过虚拟 https 源供给，双击即用，不依赖外部浏览器。
+// 编译：见同目录 build.ps1（使用 .NET Framework 自带 csc，需 C# 5 语法）。
+
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.IO;
+using System.Diagnostics;
+using System.Text;
+using System.Web.Script.Serialization;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Threading;
+using System.Windows.Forms;
+using Microsoft.Web.WebView2.Core;
+using Microsoft.Web.WebView2.WinForms;
+
+[assembly: AssemblyTitle("剧情分支编辑器 · Branch Studio")]
+[assembly: AssemblyProduct("Branch Studio")]
+[assembly: AssemblyCompany("XDL")]
+[assembly: AssemblyVersion("1.2.46.0")]
+[assembly: AssemblyFileVersion("1.2.46.0")]
+
+namespace BranchStudio
+{
+    internal static class Program
+    {
+        internal const string AppName = "剧情分支编辑器";
+        internal const string AppTitle = "剧情分支编辑器 · Branch Studio";
+        internal const string BaseUrl = "https://branchstudio.app/";
+
+        [STAThread]
+        private static void Main(string[] args)
+        {
+            bool created;
+            using (Mutex mutex = new Mutex(true, "BranchStudio-SingleInstance-9f3a", out created))
+            {
+                if (!created)
+                {
+                    MessageBox.Show(
+                        "剧情分支编辑器已经在运行了。\r\n如果找不到窗口，看一眼任务栏。",
+                        AppTitle, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    return;
+                }
+
+                Native.Prepare();
+                try { Environment.CurrentDirectory = Native.CacheDir(); } catch (Exception) { }
+                AppDomain.CurrentDomain.AssemblyResolve += ResolveManaged;
+
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+                Application.ThreadException += OnThreadException;
+                AppDomain.CurrentDomain.UnhandledException += OnUnhandledException;
+                try
+                {
+                    Application.Run(new MainForm(args));
+                }
+                catch (Exception ex)
+                {
+                    MessageBox.Show("程序启动失败：\r\n" + ex.Message, AppTitle,
+                        MessageBoxButtons.OK, MessageBoxIcon.Error);
+                }
+                GC.KeepAlive(mutex);
+            }
+        }
+
+        private static void OnThreadException(object sender, ThreadExceptionEventArgs e)
+        {
+            ShowFatal(e.Exception);
+        }
+
+        private static void OnUnhandledException(object sender, UnhandledExceptionEventArgs e)
+        {
+            ShowFatal(e.ExceptionObject as Exception);
+        }
+
+        private static void ShowFatal(Exception ex)
+        {
+            string text = ex == null ? "未知错误" : (ex.Message + "\r\n\r\n" + ex.GetType().Name);
+            MessageBox.Show("出了点问题：\r\n" + text + "\r\n\r\n如果反复出现，重启程序试试。",
+                AppTitle, MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+
+        // 把内嵌的 WebView2 托管库在需要时加载进来
+        private static Assembly ResolveManaged(object sender, ResolveEventArgs e)
+        {
+            string simple = new AssemblyName(e.Name).Name;
+            string res = null;
+            if (simple == "Microsoft.Web.WebView2.Core") res = "lib.Core.dll";
+            else if (simple == "Microsoft.Web.WebView2.WinForms") res = "lib.WinForms.dll";
+            if (res == null) return null;
+            byte[] bytes = Native.ReadResource(res);
+            return bytes == null ? null : Assembly.Load(bytes);
+        }
+    }
+
+    // 文件读写：项目存「文档\Branch Studio\projects」，导出存 exports（可在程序里改）
+    internal static class DataStore
+    {
+        internal static string CurrentDownloadFolder = "general";
+        // 容纳 8 MiB 图片的 Base64 消息；更大的文件由 WebView2 直接下载。
+        private static readonly JavaScriptSerializer Json = new JavaScriptSerializer { MaxJsonLength = 16 * 1024 * 1024 };
+
+        internal static string DataDir { get { return Native.DocsDir(); } }
+        internal static string ProjectsDir { get { return Path.Combine(DataDir, "projects"); } }
+        internal static string SettingFile { get { return Path.Combine(DataDir, "settings.txt"); } }
+
+        internal static string ExportsDir
+        {
+            get
+            {
+                string custom = ReadSetting("exportsDir");
+                if (!string.IsNullOrEmpty(custom))
+                {
+                    try { Directory.CreateDirectory(custom); return custom; }
+                    catch (Exception) { }
+                }
+                return Path.Combine(DataDir, "exports");
+            }
+        }
+
+        // settings.txt 就是几行 key=value，够用
+        internal static string ReadSetting(string key)
+        {
+            try
+            {
+                if (!File.Exists(SettingFile)) return null;
+                string[] lines = File.ReadAllLines(SettingFile, Encoding.UTF8);
+                foreach (string line in lines)
+                {
+                    int at = line.IndexOf('=');
+                    if (at <= 0) continue;
+                    if (string.Equals(line.Substring(0, at).Trim(), key, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return line.Substring(at + 1).Trim();
+                    }
+                }
+            }
+            catch (Exception) { }
+            return null;
+        }
+
+        internal static void WriteSetting(string key, string value)
+        {
+            try
+            {
+                Dictionary<string, string> map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                if (File.Exists(SettingFile))
+                {
+                    string[] lines = File.ReadAllLines(SettingFile, Encoding.UTF8);
+                    foreach (string line in lines)
+                    {
+                        int at = line.IndexOf('=');
+                        if (at <= 0) continue;
+                        map[line.Substring(0, at).Trim()] = line.Substring(at + 1).Trim();
+                    }
+                }
+                map[key] = value ?? "";
+                List<string> output = new List<string>();
+                foreach (KeyValuePair<string, string> kv in map)
+                {
+                    if (!string.IsNullOrEmpty(kv.Key)) output.Add(kv.Key + "=" + kv.Value);
+                }
+                Directory.CreateDirectory(DataDir);
+                File.WriteAllLines(SettingFile, output.ToArray(), new UTF8Encoding(false));
+            }
+            catch (Exception) { }
+        }
+
+        internal static Dictionary<string, object> Parse(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return new Dictionary<string, object>();
+            object raw = Json.DeserializeObject(text);
+            Dictionary<string, object> dict = raw as Dictionary<string, object>;
+            return dict ?? new Dictionary<string, object>();
+        }
+
+        internal static string Str(Dictionary<string, object> dict, string key)
+        {
+            if (dict == null || !dict.ContainsKey(key) || dict[key] == null) return "";
+            return Convert.ToString(dict[key]);
+        }
+
+        internal static long Num(Dictionary<string, object> dict, string key)
+        {
+            if (dict == null || !dict.ContainsKey(key) || dict[key] == null) return 0;
+            try { return Convert.ToInt64(dict[key]); }
+            catch (Exception) { return 0; }
+        }
+
+        internal static Dictionary<string, object> Dict(Dictionary<string, object> dict, string key)
+        {
+            if (dict == null || !dict.ContainsKey(key)) return new Dictionary<string, object>();
+            return dict[key] as Dictionary<string, object> ?? new Dictionary<string, object>();
+        }
+
+        internal static string Reply(string id, bool ok, object data, string error)
+        {
+            Dictionary<string, object> r = new Dictionary<string, object>();
+            r["id"] = id ?? "";
+            r["ok"] = ok;
+            r["data"] = data;
+            if (!ok) r["error"] = error ?? "未知错误";
+            return Json.Serialize(r);
+        }
+
+        internal static string SafeId(string id)
+        {
+            StringBuilder sb = new StringBuilder();
+            foreach (char c in (id ?? ""))
+            {
+                if (char.IsLetterOrDigit(c) || c == '-' || c == '_' || c == '.') sb.Append(c);
+            }
+            string s = sb.ToString();
+            return s.Length == 0 ? "project" : s;
+        }
+
+        internal static string SafeName(string name)
+        {
+            string bad = "\\/:*?\"<>|";
+            StringBuilder sb = new StringBuilder();
+            foreach (char c in (name ?? ""))
+            {
+                sb.Append(bad.IndexOf(c) >= 0 ? '_' : c);
+            }
+            string s = sb.ToString().Trim();
+            if (s.Length == 0) s = "branch-studio-export";
+            if (s.Length > 90) s = s.Substring(0, 90);
+            return s;
+        }
+
+        internal static string Available(string dir, string name)
+        {
+            string baseName = Path.GetFileNameWithoutExtension(name);
+            string ext = Path.GetExtension(name);
+            string path = Path.Combine(dir, name);
+            int i = 2;
+            while (File.Exists(path) && i < 999)
+            {
+                path = Path.Combine(dir, baseName + " (" + i + ")" + ext);
+                i++;
+            }
+            return path;
+        }
+
+        internal static object Handle(string cmd, Dictionary<string, object> args)
+        {
+            if (cmd == "info")
+            {
+                Dictionary<string, object> info = new Dictionary<string, object>();
+                info["app"] = "Branch Studio";
+                info["dataDir"] = DataDir;
+                info["projectsDir"] = ProjectsDir;
+                info["exportsDir"] = ExportsDir;
+                return info;
+            }
+            if (cmd == "list") return ListProjects();
+            if (cmd == "read") return ReadProject(Str(args, "id"));
+            if (cmd == "write") { WriteProject(Str(args, "id"), Str(args, "text")); return null; }
+            if (cmd == "remove") { RemoveProject(Str(args, "id")); return null; }
+            if (cmd == "setDownloadFolder") { CurrentDownloadFolder=SafeName(Str(args,"folder")); return null; }
+            if (cmd == "save") return SaveExport(Str(args, "name"), Str(args, "text"), Str(args, "base64"), Str(args,"projectFolder"));
+            if (cmd == "chooseExportDir")
+            {
+                Dictionary<string, object> r = new Dictionary<string, object>();
+                r["exportsDir"] = ChooseExportDir();
+                return r;
+            }
+            if (cmd == "openDir") { OpenDir(Str(args, "which")); return null; }
+            throw new Exception("不认识的命令：" + cmd);
+        }
+
+        private static string ProjectPath(string id)
+        {
+            string safe=SafeId(id);
+            if(String.IsNullOrEmpty(id) || safe!=id) throw new Exception("项目 id 无效");
+            string direct=Path.Combine(ProjectsDir,safe+".json");
+            if(File.Exists(direct)) return direct;
+            foreach(string d in Directory.GetDirectories(ProjectsDir)) {
+                string candidate=Path.Combine(d,safe+".json");
+                if(File.Exists(candidate)) return candidate;
+            }
+            return direct;
+        }
+        private static List<Dictionary<string, object>> ListProjects()
+        {
+            List<Dictionary<string, object>> list=new List<Dictionary<string, object>>();
+            Directory.CreateDirectory(ProjectsDir);
+            foreach(string f in Directory.GetFiles(ProjectsDir,"*.json",SearchOption.TopDirectoryOnly)) AddProject(list,f);
+            foreach(string d in Directory.GetDirectories(ProjectsDir))
+                foreach(string f in Directory.GetFiles(d,"*.json",SearchOption.TopDirectoryOnly)) AddProject(list,f);
+            list.Sort(delegate(Dictionary<string, object> a,Dictionary<string, object> b){return Convert.ToInt64(b["updatedAt"]).CompareTo(Convert.ToInt64(a["updatedAt"]));});
+            return list;
+        }
+        private static void AddProject(List<Dictionary<string, object>> list,string f)
+        {
+            try {
+                Dictionary<string, object> raw=Parse(File.ReadAllText(f,Encoding.UTF8));
+                string id=Str(raw,"id"); if(String.IsNullOrEmpty(id)) id=Path.GetFileNameWithoutExtension(f);
+                if(list.Exists(delegate(Dictionary<string, object> x){return Str(x,"id")==id;})) return;
+                Dictionary<string, object> m=new Dictionary<string, object>();
+                m["id"]=id; m["title"]=String.IsNullOrEmpty(Str(raw,"title"))?"未命名剧本":Str(raw,"title");
+                m["updatedAt"]=Num(raw,"updatedAt"); m["folder"]=Path.GetFileName(Path.GetDirectoryName(f));
+                object nodes=raw.ContainsKey("nodes")?raw["nodes"]:null, edges=raw.ContainsKey("edges")?raw["edges"]:null;
+                m["nodes"]=(nodes is object[])?((object[])nodes).Length:0; m["edges"]=(edges is object[])?((object[])edges).Length:0; list.Add(m);
+            } catch(Exception) { }
+        }
+        private static Dictionary<string, object> ReadProject(string id)
+        {
+            string path=ProjectPath(id); if(!File.Exists(path)) throw new Exception("找不到项目文件："+SafeId(id)+".json");
+            return Parse(File.ReadAllText(path,Encoding.UTF8));
+        }
+        private static void WriteProject(string id,string text)
+        {
+            if(String.IsNullOrEmpty(id) || SafeId(id)!=id) throw new Exception("项目 id 无效");
+            Directory.CreateDirectory(ProjectsDir);
+            Dictionary<string,object> raw=Parse(text??"{}"); string desired=SafeName(Str(raw,"_folder"));
+            if(desired=="branch-studio-export") desired=SafeName(Str(raw,"title"));
+            string old=ProjectPath(id), dir=ProjectsDir;
+            string oldDir=File.Exists(old)?Path.GetDirectoryName(old):"";
+            bool oldOwned=File.Exists(Path.Combine(oldDir,".branch-owner")) && File.ReadAllText(Path.Combine(oldDir,".branch-owner"),Encoding.UTF8)==id;
+            if(File.Exists(old) && oldDir!=ProjectsDir && String.IsNullOrEmpty(desired)) dir=oldDir;
+            if(!String.IsNullOrEmpty(desired)) dir=Path.Combine(ProjectsDir,desired);
+            if(File.Exists(old) && String.Equals(oldDir,dir,StringComparison.OrdinalIgnoreCase)) dir=oldDir;
+            else if(!String.IsNullOrEmpty(desired) && oldOwned) {
+                string oldName=Path.GetFileName(oldDir), suffix=oldName.StartsWith(desired+" (",StringComparison.OrdinalIgnoreCase) && oldName.EndsWith(")")?oldName.Substring(desired.Length+2,oldName.Length-desired.Length-3):"";
+                int parsed; if(String.Equals(oldName,desired,StringComparison.OrdinalIgnoreCase) || (Int32.TryParse(suffix,out parsed) && parsed>=2)) dir=oldDir;
+            }
+            if(Directory.Exists(dir) && !String.Equals(dir,oldDir,StringComparison.OrdinalIgnoreCase)) {
+                string stem=String.IsNullOrEmpty(desired)?"未命名剧本":desired;
+                for(int n=2; Directory.Exists(dir); n++) {
+                    string owner=Path.Combine(dir,".branch-owner");
+                    if(File.Exists(owner) && File.ReadAllText(owner,Encoding.UTF8)==id) break;
+                    dir=Path.Combine(ProjectsDir,stem+" ("+n+")");
+                }
+            }
+            Directory.CreateDirectory(dir);
+            string path=Path.Combine(dir,id+".json"),tmp=path+".tmp";
+            File.WriteAllText(tmp,text??"{}",new UTF8Encoding(false));
+            if(File.Exists(path)) File.Delete(path); File.Move(tmp,path);
+            string marker=Path.Combine(dir,".branch-owner");
+            if(!File.Exists(marker)) File.WriteAllText(marker,id,new UTF8Encoding(false));
+            if(File.Exists(old) && !String.Equals(old,path,StringComparison.OrdinalIgnoreCase)) {
+                File.Delete(old);
+                if(oldOwned) { string oldMarker=Path.Combine(oldDir,".branch-owner"); if(File.Exists(oldMarker)) File.Delete(oldMarker); }
+                if(Directory.Exists(oldDir) && Directory.GetFileSystemEntries(oldDir).Length==0) Directory.Delete(oldDir);
+            }
+        }
+        private static void RemoveProject(string id)
+        {
+            string path=ProjectPath(id); if(!File.Exists(path)) return;
+            string dir=Path.GetDirectoryName(path), marker=Path.Combine(dir,".branch-owner");
+            bool owned=File.Exists(marker) && File.ReadAllText(marker,Encoding.UTF8)==id;
+            if(owned && dir!=ProjectsDir) Directory.Delete(dir,true);
+            else {File.Delete(path); if(Directory.Exists(dir) && Directory.GetFileSystemEntries(dir).Length==0) Directory.Delete(dir);}
+        }
+
+        private static Dictionary<string, object> SaveExport(string name, string text, string base64, string projectFolder)
+        {
+            string dir = Path.Combine(ExportsDir, SafeName(projectFolder));
+            Directory.CreateDirectory(dir);
+            string path = Available(dir, SafeName(name));
+            if (!string.IsNullOrEmpty(base64))
+            {
+                File.WriteAllBytes(path, Convert.FromBase64String(base64));
+            }
+            else
+            {
+                File.WriteAllText(path, text ?? "", new UTF8Encoding(false));
+            }
+            Dictionary<string, object> r = new Dictionary<string, object>();
+            r["path"] = path;
+            return r;
+        }
+
+        private static string ChooseExportDir()
+        {
+            using (FolderBrowserDialog dlg = new FolderBrowserDialog())
+            {
+                dlg.Description = "选择导出文件的保存位置";
+                dlg.ShowNewFolderButton = true;
+                try { dlg.SelectedPath = ExportsDir; } catch (Exception) { }
+                if (dlg.ShowDialog() != DialogResult.OK) return ExportsDir;
+                WriteSetting("exportsDir", dlg.SelectedPath);
+                return dlg.SelectedPath;
+            }
+        }
+
+        private static void OpenDir(string which)
+        {
+            string dir = string.Equals(which, "exports", StringComparison.OrdinalIgnoreCase) ? ExportsDir : DataDir;
+            try
+            {
+                Directory.CreateDirectory(dir);
+                Process.Start("explorer.exe", "\"" + dir + "\"");
+            }
+            catch (Exception) { }
+        }
+    }
+
+    internal static class Native
+    {
+        [DllImport("kernel32", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern IntPtr LoadLibraryW(string path);
+
+        private static bool prepared;
+
+        // WebView2 需要 exe 旁边（或 PATH 里）有 WebView2Loader.dll；
+        // 这里把它从资源里解到本地目录再手动加载，做到单文件。
+        internal static void Prepare()
+        {
+            if (prepared) return;
+            prepared = true;
+            try
+            {
+                string dir = Path.Combine(LocalDir(), "bin");
+                Directory.CreateDirectory(dir);
+                string dll = Path.Combine(dir, "WebView2Loader.dll");
+                byte[] bytes = ReadResource("native.WebView2Loader.dll");
+                if (bytes != null)
+                {
+                    bool need = true;
+                    if (File.Exists(dll) && new FileInfo(dll).Length == bytes.Length) need = false;
+                    if (need) File.WriteAllBytes(dll, bytes);
+                    LoadLibraryW(dll);
+                }
+            }
+            catch (Exception)
+            {
+                // 静默：WebView2 也可能自己从系统里找到 loader
+            }
+        }
+
+        private static string cacheDir;
+
+        // 程序自己的缓存（WebView2 用户数据、日志、窗口位置），不放进文档
+        internal static string CacheDir()
+        {
+            if (cacheDir != null) return cacheDir;
+
+            // 这里必须真写一下试试：CreateDirectory 在某些受限环境下不会抛异常，
+            // 但后面 WebView2 往这个目录里建子目录时会被拒绝。
+            List<string> candidates = new List<string>();
+            try
+            {
+                candidates.Add(Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "BranchStudio"));
+            }
+            catch (Exception) { }
+            candidates.Add(Path.Combine(LocalDir(), "cache"));
+            candidates.Add(Path.Combine(Path.GetTempPath(), "BranchStudio"));
+
+            foreach (string dir in candidates)
+            {
+                if (Writable(dir))
+                {
+                    cacheDir = dir;
+                    return dir;
+                }
+            }
+
+            cacheDir = Path.Combine(Path.GetTempPath(), "BranchStudio");
+            try { Directory.CreateDirectory(cacheDir); } catch (Exception) { }
+            return cacheDir;
+        }
+
+        private static string docsDir;
+
+        // 剧本和导出文件：文档\Branch Studio
+        internal static string DocsDir()
+        {
+            if (docsDir != null) return docsDir;
+            List<string> candidates = new List<string>();
+
+            // 安装程序会写一个 datadir.txt（就在 exe 旁边），里面是用户在安装时选的数据目录
+            try
+            {
+                string exeDir = Path.GetDirectoryName(Application.ExecutablePath);
+                string cfg = Path.Combine(exeDir, "datadir.txt");
+                if (File.Exists(cfg))
+                {
+                    string custom = File.ReadAllText(cfg).Trim().Trim('"');
+                    if (custom.Length > 0) candidates.Add(custom);
+                }
+            }
+            catch (Exception) { }
+
+            try
+            {
+                string docs = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+                if (!string.IsNullOrEmpty(docs)) candidates.Add(Path.Combine(docs, "Branch Studio"));
+            }
+            catch (Exception) { }
+            candidates.Add(Path.Combine(CacheDir(), "data"));
+            foreach (string dir in candidates)
+            {
+                if (Writable(dir)) { docsDir = dir; break; }
+            }
+            if (docsDir == null)
+            {
+                docsDir = Path.Combine(Path.GetTempPath(), "Branch Studio");
+                try { Directory.CreateDirectory(docsDir); } catch (Exception) { }
+            }
+            foreach (string sub in new string[] { "projects", "exports" })
+            {
+                try { Directory.CreateDirectory(Path.Combine(docsDir, sub)); } catch (Exception) { }
+            }
+            return docsDir;
+        }
+
+        private static string dataRoot;
+
+        // 数据目录：优先放在 exe 旁边（绿色版，拷走就能带走剧本），
+        // 不行就退到 %LOCALAPPDATA%，再不行退到临时目录。
+        internal static string LocalDir()
+        {
+            if (dataRoot != null) return dataRoot;
+
+            string exeDir = null;
+            try { exeDir = Path.GetDirectoryName(Application.ExecutablePath); } catch (Exception) { }
+
+            List<string> candidates = new List<string>();
+            if (!string.IsNullOrEmpty(exeDir))
+            {
+                candidates.Add(Path.Combine(exeDir, "BranchStudio-data"));
+            }
+            candidates.Add(Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "BranchStudio"));
+            candidates.Add(Path.Combine(Path.GetTempPath(), "BranchStudio"));
+
+            foreach (string dir in candidates)
+            {
+                if (Writable(dir))
+                {
+                    dataRoot = dir;
+                    return dir;
+                }
+            }
+
+            dataRoot = Path.Combine(Path.GetTempPath(), "BranchStudio");
+            try { Directory.CreateDirectory(dataRoot); } catch (Exception) { }
+            return dataRoot;
+        }
+
+        private static bool Writable(string dir)
+        {
+            try
+            {
+                Directory.CreateDirectory(dir);
+                string probe = Path.Combine(dir, ".write-test");
+                File.WriteAllText(probe, "ok");
+                File.Delete(probe);
+                return true;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
+        internal static byte[] ReadResource(string name)
+        {
+            Stream stream = Assembly.GetExecutingAssembly().GetManifestResourceStream(name);
+            if (stream == null) return null;
+            using (stream)
+            {
+                byte[] buffer = new byte[stream.Length];
+                int offset = 0;
+                while (offset < buffer.Length)
+                {
+                    int read = stream.Read(buffer, offset, buffer.Length - offset);
+                    if (read <= 0) break;
+                    offset += read;
+                }
+                if (offset == buffer.Length) return buffer;
+                byte[] trimmed = new byte[offset];
+                Array.Copy(buffer, trimmed, offset);
+                return trimmed;
+            }
+        }
+    }
+
+    internal class MainForm : Form
+    {
+        private readonly WebView2 web;
+        private readonly string[] args;
+        private CoreWebView2 core;
+        private readonly System.Windows.Forms.Timer msgTimer;
+        private string savedTitle;
+
+        internal MainForm(string[] argv)
+        {
+            args = argv == null ? new string[0] : argv;
+
+            Text = Program.AppTitle;
+            StartPosition = FormStartPosition.CenterScreen;
+            AutoScaleMode = AutoScaleMode.None;
+
+            // 程序是 DPI 感知的，这里用的是物理像素，按屏幕实际大小挑一个舒服的窗口尺寸
+            Rectangle work = Screen.PrimaryScreen.WorkingArea;
+            int wantW = Math.Min(1400, Math.Max(1040, work.Width - 80));
+            int wantH = Math.Min(900, Math.Max(700, work.Height - 80));
+            Size = new Size(wantW, wantH);
+            MinimumSize = new Size(940, 620);
+            BackColor = Color.FromArgb(13, 17, 23);
+            DoubleBuffered = true;
+            try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch (Exception) { }
+
+            web = new WebView2();
+            web.Dock = DockStyle.Fill;
+            try { web.DefaultBackgroundColor = Color.FromArgb(13, 17, 23); } catch (Exception) { }
+            Controls.Add(web);
+
+            msgTimer = new System.Windows.Forms.Timer();
+            msgTimer.Interval = 4200;
+            msgTimer.Tick += OnMessageTimeout;
+
+            KeyPreview = true;
+            KeyDown += OnKeyDown;
+            Load += OnFormLoad;
+            FormClosing += OnFormClosing;
+        }
+
+        private async void OnFormLoad(object sender, EventArgs e)
+        {
+            // 第一次打开就铺满屏幕（画布越大越好用）；之后记住上次的窗口大小
+            if (!RestoreWindowBounds())
+            {
+                WindowState = FormWindowState.Maximized;
+            }
+
+            try
+            {
+                string dataDir = Path.Combine(Native.CacheDir(), "WebView2");
+                Directory.CreateDirectory(dataDir);
+
+                CoreWebView2EnvironmentOptions options = new CoreWebView2EnvironmentOptions();
+                string debugPort = ArgValue("--debug-port");
+                if (!string.IsNullOrEmpty(debugPort))
+                {
+                    options.AdditionalBrowserArguments = "--remote-debugging-port=" + debugPort;
+                }
+
+                CoreWebView2Environment env = await CoreWebView2Environment.CreateAsync(null, dataDir, options);
+                await web.EnsureCoreWebView2Async(env);
+                core = web.CoreWebView2;
+
+                CoreWebView2Settings settings = core.Settings;
+                settings.AreDefaultContextMenusEnabled = false;
+                settings.AreDevToolsEnabled = ArgValue("--devtools") == "1";
+                settings.IsZoomControlEnabled = false;
+                settings.IsStatusBarEnabled = false;
+                settings.AreBrowserAcceleratorKeysEnabled = false;
+                settings.IsPasswordAutosaveEnabled = false;
+                settings.IsGeneralAutofillEnabled = false;
+                settings.IsSwipeNavigationEnabled = false;
+
+                core.AddWebResourceRequestedFilter(Program.BaseUrl + "*", CoreWebView2WebResourceContext.All);
+                core.WebResourceRequested += OnWebResourceRequested;
+                core.DownloadStarting += OnDownloadStarting;
+                core.WebMessageReceived += OnWebMessage;
+                core.NavigationCompleted += OnNavigationCompleted;
+                core.ProcessFailed += OnProcessFailed;
+                core.Navigate(Program.BaseUrl + "index.html");
+                web.Focus();
+            }
+            catch (WebView2RuntimeNotFoundException)
+            {
+                MessageBox.Show(
+                    "这台电脑缺少 Microsoft Edge WebView2 运行时，程序画不出界面。\r\n\r\n"
+                    + "装一次就好，以后都不用再管：搜「WebView2 Runtime」，\r\n"
+                    + "从微软官网下载 Evergreen 安装包，双击装完再打开本程序。",
+                    Program.AppTitle, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                Close();
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(
+                    "界面初始化失败：\r\n" + ex.Message + "\r\n\r\n"
+                    + "如果反复出现，请确认系统已安装 Microsoft Edge WebView2 运行时。",
+                    Program.AppTitle, MessageBoxButtons.OK, MessageBoxIcon.Error);
+                Close();
+            }
+        }
+
+        private static readonly Dictionary<string, string[]> Assets =
+            new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase)
+            {
+                { "index.html", new string[] { "app.index.html", "text/html; charset=utf-8" } },
+                { "style.css", new string[] { "app.style.css", "text/css; charset=utf-8" } },
+                { "app.js", new string[] { "app.app.js", "application/javascript; charset=utf-8" } }
+            };
+
+        private void OnWebResourceRequested(object sender, CoreWebView2WebResourceRequestedEventArgs e)
+        {
+            if (core == null) return;
+            Uri uri;
+            if (!Uri.TryCreate(e.Request.Uri, UriKind.Absolute, out uri)) return;
+
+            string name = uri.AbsolutePath.TrimStart('/');
+            if (name.Length == 0) name = "index.html";
+
+            string[] asset;
+            if (!Assets.TryGetValue(name, out asset))
+            {
+                e.Response = core.Environment.CreateWebResourceResponse(
+                    null, 404, "Not Found", "Content-Type: text/plain; charset=utf-8");
+                return;
+            }
+
+            byte[] bytes = Native.ReadResource(asset[0]);
+            if (bytes == null)
+            {
+                e.Response = core.Environment.CreateWebResourceResponse(
+                    null, 500, "Missing", "Content-Type: text/plain; charset=utf-8");
+                return;
+            }
+
+            e.Response = core.Environment.CreateWebResourceResponse(
+                new MemoryStream(bytes), 200, "OK",
+                "Content-Type: " + asset[1] + "\r\nCache-Control: no-store");
+        }
+
+        private void OnNavigationCompleted(object sender, CoreWebView2NavigationCompletedEventArgs e)
+        {
+            if (!e.IsSuccess)
+            {
+                ShowMessage("页面加载失败（" + e.WebErrorStatus + "），按 F5 可以重试。");
+            }
+        }
+
+        private void OnProcessFailed(object sender, CoreWebView2ProcessFailedEventArgs e)
+        {
+            if (e.ProcessFailedKind == CoreWebView2ProcessFailedKind.BrowserProcessExited)
+            {
+                ShowMessage("内核进程退出了，重启程序试试。");
+            }
+        }
+
+        // 页面里的存储、导出都走这条通道，落到本地文件上
+        private void OnWebMessage(object sender, CoreWebView2WebMessageReceivedEventArgs e)
+        {
+            string id = null;
+            string reply;
+            try
+            {
+                // 页面是用 postMessage(JSON字符串) 发过来的：
+                // 这时 WebMessageAsJson 会把整个字符串再包一层引号，必须先用
+                // TryGetWebMessageAsString 把里面那层 JSON 取出来。
+                string raw = null;
+                try { raw = e.TryGetWebMessageAsString(); } catch (Exception) { }
+                if (raw == null) raw = e.WebMessageAsJson;
+
+                Dictionary<string, object> msg = DataStore.Parse(raw);
+                id = DataStore.Str(msg, "id");
+                object data = DataStore.Handle(DataStore.Str(msg, "cmd"), DataStore.Dict(msg, "args"));
+                reply = DataStore.Reply(id, true, data, null);
+            }
+            catch (Exception ex)
+            {
+                reply = DataStore.Reply(id, false, null, ex.Message);
+            }
+            try { core.PostWebMessageAsJson(reply); } catch (Exception) { }
+        }
+
+        // 大图和浏览器下载回退也使用用户选定的导出目录。
+        private void OnDownloadStarting(object sender, CoreWebView2DownloadStartingEventArgs e)
+        {
+            try
+            {
+                string dir;
+                dir = Path.Combine(DataStore.ExportsDir, DataStore.SafeName(DataStore.CurrentDownloadFolder));
+                string name = Path.GetFileName(e.ResultFilePath);
+                if (string.IsNullOrEmpty(name)) name = "branch-studio-export.png";
+
+                Directory.CreateDirectory(dir);
+                string target = AvailablePath(dir, name);
+                e.ResultFilePath = target;
+                e.Handled = true;
+
+                string shown = Path.GetDirectoryName(target);
+                ShowMessage("已保存到「" + Path.GetFileName(shown) + "」文件夹：" + Path.GetFileName(target));
+            }
+            catch (Exception)
+            {
+                // 出问题就让 WebView2 按默认方式处理
+            }
+        }
+
+        private static string DownloadsDir()
+        {
+            try
+            {
+                string known = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
+                if (Directory.Exists(known)) return known;
+            }
+            catch (Exception) { }
+            return Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+        }
+
+        private static string AvailablePath(string dir, string name)
+        {
+            Directory.CreateDirectory(dir);
+            string baseName = Path.GetFileNameWithoutExtension(name);
+            string ext = Path.GetExtension(name);
+            string path = Path.Combine(dir, name);
+            int i = 2;
+            while (File.Exists(path) && i < 999)
+            {
+                path = Path.Combine(dir, baseName + " (" + i + ")" + ext);
+                i++;
+            }
+            return path;
+        }
+
+        private void ShowMessage(string text)
+        {
+            if (savedTitle == null) savedTitle = Text;
+            Text = Program.AppName + " — " + text;
+            msgTimer.Stop();
+            msgTimer.Start();
+        }
+
+        private void OnMessageTimeout(object sender, EventArgs e)
+        {
+            msgTimer.Stop();
+            if (savedTitle != null) Text = savedTitle;
+            savedTitle = null;
+        }
+
+        private void OnKeyDown(object sender, KeyEventArgs e)
+        {
+            if (e.KeyCode == Keys.F5)
+            {
+                if (core != null) core.Reload();
+                e.Handled = true;
+                e.SuppressKeyPress = true;
+                return;
+            }
+            if (e.KeyCode == Keys.F11)
+            {
+                FormBorderStyle = FormBorderStyle == FormBorderStyle.None
+                    ? FormBorderStyle.Sizable : FormBorderStyle.None;
+                WindowState = FormBorderStyle == FormBorderStyle.None
+                    ? FormWindowState.Maximized : FormWindowState.Normal;
+                e.Handled = true;
+                e.SuppressKeyPress = true;
+            }
+        }
+
+        private string BoundsFile()
+        {
+            return Path.Combine(Native.CacheDir(), "window.txt");
+        }
+
+        private void SaveBounds()
+        {
+            try
+            {
+                bool max = WindowState == FormWindowState.Maximized;
+                Rectangle r = max ? RestoreBounds : Bounds;
+                File.WriteAllText(BoundsFile(), r.X + "," + r.Y + "," + r.Width + "," + r.Height + "," + (max ? "1" : "0"));
+            }
+            catch (Exception) { }
+        }
+
+        private bool RestoreWindowBounds()
+        {
+            try
+            {
+                string file = BoundsFile();
+                if (!File.Exists(file)) return false;
+                string[] parts = File.ReadAllText(file).Split(',');
+                if (parts.Length < 5) return false;
+                int x = int.Parse(parts[0]);
+                int y = int.Parse(parts[1]);
+                int w = int.Parse(parts[2]);
+                int h = int.Parse(parts[3]);
+
+                if (w < MinimumSize.Width || h < MinimumSize.Height) return false;
+
+                Rectangle r = new Rectangle(x, y, w, h);
+                bool visible = false;
+                foreach (Screen screen in Screen.AllScreens)
+                {
+                    Rectangle inter = Rectangle.Intersect(screen.WorkingArea, r);
+                    if (inter.Width > 120 && inter.Height > 120) { visible = true; break; }
+                }
+                if (!visible) return false;
+
+                StartPosition = FormStartPosition.Manual;
+                Bounds = r;
+                if (parts[4].Trim() == "1") WindowState = FormWindowState.Maximized;
+                return true;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
+        private void OnFormClosing(object sender, FormClosingEventArgs e)
+        {
+            SaveBounds();
+            msgTimer.Stop();
+        }
+
+        private string ArgValue(string name)
+        {
+            for (int i = 0; i < args.Length; i++)
+            {
+                string a = args[i];
+                if (a == name && i + 1 < args.Length) return args[i + 1];
+                if (a.StartsWith(name + "=", StringComparison.OrdinalIgnoreCase)) return a.Substring(name.Length + 1);
+            }
+            return null;
+        }
+    }
+}

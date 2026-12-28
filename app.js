@@ -2230,8 +2230,53 @@
     return h;
   }
 
+  const APP_VERSION = '1.2.47';
+  const RELEASE_REPO = '1485666132/branch-studio';
+  let checkingRelease, newerTag = '';
+  function latestRelease() {
+    if (checkingRelease) return checkingRelease;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10000);
+    checkingRelease = fetch('https://api.github.com/repos/' + RELEASE_REPO + '/releases/latest', {
+      signal: controller.signal, credentials: 'omit', referrerPolicy: 'no-referrer', cache: 'no-store'
+    }).then(async response => {
+      if (response.status === 404) return '暂未找到公开正式版';
+      if (!response.ok) throw Error('HTTP ' + response.status);
+      const release = await response.json();
+      const tag = release.tag_name;
+      if (release.draft || release.prerelease || typeof tag !== 'string' || !/^v?\d{1,9}\.\d{1,9}\.\d{1,9}$/.test(tag)) return '无法识别正式版本号';
+      const parts = tag.replace(/^v/, '').split('.').map(Number);
+      const diff = APP_VERSION.split('.').map((v,i) => parts[i] - Number(v)).find(n => n !== 0);
+      newerTag = diff > 0 ? tag : '';
+      try { localStorage.setItem('bs.latest.' + APP_VERSION, newerTag); } catch (_) {}
+      el.btnHelp.textContent = newerTag ? '使用说明 · 有新版' : '使用说明';
+      return newerTag ? '发现新版本 ' + tag : '当前已是最新版本';
+    }).catch(() => '检查失败，请检查网络或稍后重试').finally(() => {
+      clearTimeout(timer); checkingRelease = null;
+    });
+    return checkingRelease;
+  }
+
   function openHelp() {
-    openModal({title:'使用说明',wide:true,body:'<div class="help-grid"><section><h4>画布操作</h4><ul><li>拖动画布空白处可平移，滚轮缩放。</li><li>拖节点右侧圆点到目标节点即可连线。</li><li>Ctrl 单击或 Ctrl 框选切换选择；Shift 框选追加。</li><li>双击空白处新建场景，双击节点编辑标题。</li><li>鼠标停在画布边缘可自动平移；Esc 取消当前操作。</li></ul></section><section><h4>快捷键</h4><ul class="keys"><li><span>搜索节点</span><kbd>Ctrl F</kbd></li><li><span>搜索结果切换</span><kbd>↑ / ↓</kbd></li><li><span>撤销 / 重做</span><kbd>Ctrl Z / Ctrl Shift Z</kbd></li><li><span>删除选中</span><kbd>Delete</kbd></li><li><span>复制节点</span><kbd>Ctrl D</kbd></li><li><span>全选</span><kbd>Ctrl A</kbd></li><li><span>适应画布</span><kbd>Ctrl 0</kbd></li><li><span>复制 / 粘贴</span><kbd>Ctrl C / Ctrl V</kbd></li></ul><p>按 Ctrl+F 在顶部搜索节点标题、正文、说话人、选项、条件和变量操作。输入后自动选中并居中显示第一个结果；按 ↑ / ↓ 切换时，每个命中节点都会移到画布中央。点 × 或按 Esc 关闭搜索，节点画布保持清晰。</p></section><section><h4>变量与预览</h4><ul><li>在右侧全局变量中添加整数或布尔变量，并设置初始值。</li><li>选项下方的紫色条件须全部满足。选中后执行右侧操作，进入结局时执行结局操作。通关后可带着当前变量开启下一周目。</li><li>条件节点可配置变量比较，预览按比较结果只开放对应出口。</li><li>每次重新开始预览都会重置到变量初始值。</li></ul></section><section><h4>整理与保存</h4><ul><li>选择整理方式后点「整理」，已固定的节点不会移动。</li><li>智能层级让每层整体居中，按上一层的节点顺序排列各组分支，组内按选项顺序排列。竖向布局从左到右，横向布局从上到下。</li><li>树形排序让每层子节点围绕上一级节点居中展开。横向按每列实际高度、竖向按每行实际宽度收拢短分支。旧项目点「整理」后应用。</li><li>直角折线会自动调整折点，尽量避开相邻分支。中点附近受阻时，会先在其他位置尝试两折连接，再考虑绕行。同一节点通往同一目标的选项仍可合流。</li><li>合并回线与节点至少相隔一格（24 px）。为减少交叉或重叠，回线可以离节点更远。</li><li>项目会自动保存；可用导入、导出 JSON 备份或迁移。</li><li>导出图支持 SVG 和高分辨率 PNG。</li></ul></section></div>',footer:'<div class="grow"></div><button class="btn" data-close>知道了</button>'});
+    const mountUpdate = modal => {
+      const foot = modal.querySelector('.modal-foot');
+      foot.insertAdjacentHTML('afterbegin', '<span>v' + APP_VERSION + '</span><button class="btn" id="check-update">检查更新</button><span role="status"></span>');
+      const button = foot.querySelector('#check-update'), status = button.nextElementSibling;
+      function show(message) {
+        status.textContent = message;
+        if (!newerTag) return;
+        const link = document.createElement('a');
+        link.href = 'https://github.com/' + RELEASE_REPO + '/releases/tag/' + newerTag;
+        link.target = '_blank'; link.rel = 'noopener noreferrer'; link.style.color = '#65cffa';
+        link.textContent = ' 查看 GitHub 发布页'; status.appendChild(link);
+      }
+      if (newerTag) show('发现新版本 ' + newerTag);
+      button.onclick = async () => {
+        button.disabled = true; status.textContent = '正在检查…';
+        show(await latestRelease()); button.disabled = false;
+      };
+    };
+    openModal({title:'使用说明',onMount:mountUpdate,wide:true,body:'<div class="help-grid"><section><h4>画布操作</h4><ul><li>拖动画布空白处可平移，滚轮缩放。</li><li>拖节点右侧圆点到目标节点即可连线。</li><li>Ctrl 单击或 Ctrl 框选切换选择；Shift 框选追加。</li><li>双击空白处新建场景，双击节点编辑标题。</li><li>鼠标停在画布边缘可自动平移；Esc 取消当前操作。</li></ul></section><section><h4>快捷键</h4><ul class="keys"><li><span>搜索节点</span><kbd>Ctrl F</kbd></li><li><span>搜索结果切换</span><kbd>↑ / ↓</kbd></li><li><span>撤销 / 重做</span><kbd>Ctrl Z / Ctrl Shift Z</kbd></li><li><span>删除选中</span><kbd>Delete</kbd></li><li><span>复制节点</span><kbd>Ctrl D</kbd></li><li><span>全选</span><kbd>Ctrl A</kbd></li><li><span>适应画布</span><kbd>Ctrl 0</kbd></li><li><span>复制 / 粘贴</span><kbd>Ctrl C / Ctrl V</kbd></li></ul><p>按 Ctrl+F 在顶部搜索节点标题、正文、说话人、选项、条件和变量操作。输入后自动选中并居中显示第一个结果；按 ↑ / ↓ 切换时，每个命中节点都会移到画布中央。点 × 或按 Esc 关闭搜索，节点画布保持清晰。</p></section><section><h4>变量与预览</h4><ul><li>在右侧全局变量中添加整数或布尔变量，并设置初始值。</li><li>选项下方的紫色条件须全部满足。选中后执行右侧操作，进入结局时执行结局操作。通关后可带着当前变量开启下一周目。</li><li>条件节点可配置变量比较，预览按比较结果只开放对应出口。</li><li>每次重新开始预览都会重置到变量初始值。</li></ul></section><section><h4>整理与保存</h4><ul><li>选择整理方式后点「整理」，已固定的节点不会移动。</li><li>智能层级让每层整体居中，按上一层的节点顺序排列各组分支，组内按选项顺序排列。竖向布局从左到右，横向布局从上到下。</li><li>树形排序让每层子节点围绕上一级节点居中展开。横向按每列实际高度、竖向按每行实际宽度收拢短分支。旧项目点「整理」后应用。</li><li>直角折线会自动调整折点，尽量避开相邻分支。中点附近受阻时，会先在其他位置尝试两折连接，再考虑绕行。同一节点通往同一目标的选项仍可合流。</li><li>合并回线与节点至少相隔一格（24 px）。为减少交叉或重叠，回线可以离节点更远。</li><li>项目会自动保存；可用导入、导出 JSON 备份或迁移。</li><li>启动时每天最多检查一次 GitHub 正式版，也可点击下方「检查更新」。发现新版后点击发布页链接手动下载，不上传剧本。</li><li>导出图支持 SVG 和高分辨率 PNG。</li></ul></section></div>',footer:'<div class="grow"></div><button class="btn" data-close>知道了</button>'});
   }
 
   /* ============================ 渲染 · 状态栏 ============================ */
@@ -4753,6 +4798,17 @@
       if (el.statSave) el.statSave.textContent = '已打开「' + (S.doc.title || '未命名剧本') + '」';
     });
     S.initialized = true;
+    try {
+      const key = 'bs.releaseChecked.' + APP_VERSION;
+      const cached = localStorage.getItem('bs.latest.' + APP_VERSION);
+      if (cached && /^v?\d{1,9}\.\d{1,9}\.\d{1,9}$/.test(cached)) {
+        newerTag = cached; el.btnHelp.textContent = '使用说明 · 有新版';
+      }
+      if (Date.now() - Number(localStorage.getItem(key)) >= 86400000) {
+        localStorage.setItem(key, String(Date.now()));
+        latestRelease();
+      }
+    } catch (_) { /* 存储受限时仍可手动检查 */ }
   }
 
   function startApp() {

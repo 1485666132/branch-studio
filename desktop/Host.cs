@@ -19,8 +19,8 @@ using Microsoft.Web.WebView2.WinForms;
 [assembly: AssemblyTitle("剧情分支编辑器 · Branch Studio")]
 [assembly: AssemblyProduct("Branch Studio")]
 [assembly: AssemblyCompany("XDL")]
-[assembly: AssemblyVersion("1.2.46.0")]
-[assembly: AssemblyFileVersion("1.2.46.0")]
+[assembly: AssemblyVersion("1.2.47.0")]
+[assembly: AssemblyFileVersion("1.2.47.0")]
 
 namespace BranchStudio
 {
@@ -660,6 +660,12 @@ namespace BranchStudio
                 core.WebResourceRequested += OnWebResourceRequested;
                 core.DownloadStarting += OnDownloadStarting;
                 core.WebMessageReceived += OnWebMessage;
+                core.NewWindowRequested += delegate(object newWindowSource, CoreWebView2NewWindowRequestedEventArgs args) {
+                    if (!System.Text.RegularExpressions.Regex.IsMatch(args.Uri, @"\Ahttps://github\.com/1485666132/branch-studio/releases/tag/v?[0-9]+\.[0-9]+\.[0-9]+\z")) return;
+                    args.Handled = true;
+                    try { Process.Start(new ProcessStartInfo(args.Uri) { UseShellExecute = true }); }
+                    catch (Exception) { MessageBox.Show("请在浏览器中打开：" + args.Uri); }
+                };
                 core.NavigationCompleted += OnNavigationCompleted;
                 core.ProcessFailed += OnProcessFailed;
                 core.Navigate(Program.BaseUrl + "index.html");

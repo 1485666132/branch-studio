@@ -1,0 +1,134 @@
+{
+  "version": 1,
+  "title": "雾港灯塔",
+  "desc": "雾夜里，最后一艘渡船正在寻找回港的灯光。",
+  "variables": [
+    {
+      "id": "oil",
+      "name": "灯油",
+      "type": "integer",
+      "initial": 0
+    }
+  ],
+  "nodes": [
+    {
+      "id": "night",
+      "type": "start",
+      "title": "雾夜",
+      "text": "灯塔熄灭了。",
+      "x": 50,
+      "y": 240
+    },
+    {
+      "id": "dock",
+      "type": "scene",
+      "title": "抵达码头",
+      "text": "「快，末班船就要进港了！」",
+      "x": 285,
+      "y": 220,
+      "speaker": "守夜人"
+    },
+    {
+      "id": "path",
+      "type": "choice",
+      "title": "要去仓库吗？",
+      "text": "仓库在码头另一头。",
+      "x": 590,
+      "y": 160,
+      "options": [
+        {
+          "id": "take",
+          "text": "去仓库取油",
+          "effects": [
+            {
+              "varId": "oil",
+              "op": "add",
+              "value": 1
+            }
+          ]
+        },
+        {
+          "id": "skip",
+          "text": "直接去灯塔"
+        }
+      ]
+    },
+    {
+      "id": "tower",
+      "type": "condition",
+      "title": "有灯油吗？",
+      "text": "你爬上塔顶，掀开灯罩。",
+      "x": 905,
+      "y": 170,
+      "conditions": [
+        {
+          "varId": "oil",
+          "op": ">=",
+          "value": 1
+        }
+      ]
+    },
+    {
+      "id": "light",
+      "type": "ending",
+      "title": "灯塔亮起",
+      "text": "金色的光穿过浓雾。远处传来两声汽笛。",
+      "x": 1210,
+      "y": 65
+    },
+    {
+      "id": "wait",
+      "type": "ending",
+      "title": "等待天明",
+      "text": "灯芯是干的。渡船在港外抛了锚。",
+      "x": 1210,
+      "y": 358
+    },
+    {
+      "id": "memo",
+      "type": "note",
+      "title": "音效提示",
+      "text": "灯亮后，汽笛由远及近。",
+      "x": 285,
+      "y": 410
+    }
+  ],
+  "edges": [
+    {
+      "id": "e0",
+      "from": "night",
+      "fromPort": "out",
+      "to": "dock"
+    },
+    {
+      "id": "e1",
+      "from": "dock",
+      "fromPort": "out",
+      "to": "path"
+    },
+    {
+      "id": "e2",
+      "from": "path",
+      "fromPort": "take",
+      "to": "tower"
+    },
+    {
+      "id": "e3",
+      "from": "path",
+      "fromPort": "skip",
+      "to": "tower"
+    },
+    {
+      "id": "e4",
+      "from": "tower",
+      "fromPort": "yes",
+      "to": "light"
+    },
+    {
+      "id": "e5",
+      "from": "tower",
+      "fromPort": "no",
+      "to": "wait"
+    }
+  ]
+}

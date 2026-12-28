@@ -19,8 +19,8 @@ using Microsoft.Win32;
 [assembly: AssemblyCompany("XDL")]
 [assembly: AssemblyCopyright("Copyright © XDL 2026")]
 [assembly: AssemblyDescription("剧情分支编辑器安装程序")]
-[assembly: AssemblyVersion("1.2.50.0")]
-[assembly: AssemblyFileVersion("1.2.50.0")]
+[assembly: AssemblyVersion("1.2.53.0")]
+[assembly: AssemblyFileVersion("1.2.53.0")]
 
 namespace BranchStudio.Setup
 {
@@ -29,7 +29,7 @@ namespace BranchStudio.Setup
         internal const string AppName = "Branch Studio";
         internal const string AppCn = "剧情分支编辑器";
         internal const string AppTitle = AppCn + " · " + AppName;
-        internal const string Version = "1.2.50";
+        internal const string Version = "1.2.53";
         internal const string RegKey = @"Software\Branch Studio";
         internal const string UninstKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\BranchStudio";
 
@@ -383,6 +383,20 @@ namespace BranchStudio.Setup
         }
 
         /// <summary>这个位置写不进去就自动换一个用户目录，别让「要管理员」变成门槛。</summary>
+        internal static bool IsUpgrade(string dir,bool web)
+        {
+            try {
+                if(!web) {
+                    string exe=Path.Combine(dir,"BranchStudio.exe");
+                    return File.Exists(exe) && FileVersionInfo.GetVersionInfo(exe).ProductName==Program.AppName && AssemblyName.GetAssemblyName(exe).Version < new Version(Program.Version+".0");
+                }
+                string js=Path.Combine(dir,"app.js");
+                if(!File.Exists(js)) return false;
+                string version=System.Text.RegularExpressions.Regex.Match(File.ReadAllText(js),@"const APP_VERSION\s*=\s*'([0-9.]+)'").Groups[1].Value;
+                return version.Length>0 && new Version(version)<new Version(Program.Version);
+            } catch(Exception) { return false; }
+        }
+
         internal static string ResolveInstallDir(string wanted)
         {
             if (Writable(wanted)) return wanted;
@@ -616,6 +630,7 @@ namespace BranchStudio.Setup
 #endif
             string dir = opt.InstallDir;
             Directory.CreateDirectory(dir);
+            bool upgrade=IsUpgrade(dir,Program.WebEdition);
             if (!Program.WebEdition) {
                 Step(opt, "正在确认项目保存并等待编辑器退出…", 12, report);
                 CloseRunningInstance(dir);
@@ -626,7 +641,9 @@ namespace BranchStudio.Setup
             if (Program.WebEdition)
             {
                 Step(opt, "复制界面文件（index.html / style.css / app.js）…", 25, report);
-                WriteFileSafe(Path.Combine(dir, "index.html"), ReadPayload("index.html"));
+                byte[] html=ReadPayload("index.html");
+                if(upgrade) html=Encoding.UTF8.GetBytes(Encoding.UTF8.GetString(html).Replace("</head>","<meta name=\"bs-upgrade\" content=\""+Program.Version+"\"></head>"));
+                WriteFileSafe(Path.Combine(dir, "index.html"), html);
                 WriteFileSafe(Path.Combine(dir, "style.css"), ReadPayload("style.css"));
                 WriteFileSafe(Path.Combine(dir, "app.js"), ReadPayload("app.js"));
                 Step(opt, "写入说明文件…", 45, report);
@@ -745,6 +762,7 @@ namespace BranchStudio.Setup
             catch (Exception) { }
 
             Step(opt, "收尾…", 96, report);
+            if(upgrade && !Program.WebEdition) WriteFileSafe(Path.Combine(dir,"branch-upgrade.txt"),Encoding.UTF8.GetBytes(Program.Version));
             if (opt.LaunchAfter)
             {
                 try { Process.Start(new ProcessStartInfo(target) { WorkingDirectory = dir, UseShellExecute = true }); }

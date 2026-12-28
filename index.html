@@ -25,13 +25,16 @@
         </button>
       </div>
 
-      <div class="group" id="add-tools">
+      <div class="group nav-drop">
+        <button class="btn nav-toggle" id="btn-add" aria-controls="add-tools" aria-expanded="false">新建节点</button>
+        <div class="nav-panel" id="add-tools" hidden>
         <button class="btn add" data-add="start"   title="添加起点节点"><span class="sq s-start">起</span>起点</button>
         <button class="btn add" data-add="scene"   title="添加场景 / 台词节点"><span class="sq s-scene">景</span>场景</button>
         <button class="btn add" data-add="choice"  title="添加选项节点（多分支出口）"><span class="sq s-choice">选</span>选项</button>
         <button class="btn add" data-add="condition" title="添加条件节点（是 / 否）"><span class="sq s-cond">条</span>条件</button>
         <button class="btn add" data-add="ending"  title="添加结局节点"><span class="sq s-end">终</span>结局</button>
         <button class="btn add" data-add="note"    title="添加备注便签"><span class="sq s-note">注</span>备注</button>
+        </div>
       </div>
 
       <div class="group">
@@ -41,13 +44,12 @@
 
       <div class="group">
         <select class="layout-mode flow" id="direction" aria-label="分支方向" title="切换方向并整理未固定节点"><option value="right">横向 →</option><option value="down">竖向 ↓</option></select>
-        <select class="layout-mode flow" id="connector" aria-label="连线样式" title="连接线样式"><option value="curve">曲线</option><option value="elbow">直角折线</option></select>
-        <select id="layout-mode" class="layout-mode" aria-label="整理方式" title="智能层级按列整体居中；树形排序让每层子节点围绕父节点展开；选好后点击整理">
-          <option value="smart" title="按列居中，尽量减少交叉；绕开固定节点">智能层级</option>
-          <option value="tree" title="每层子节点围绕上一级父节点居中；绕开固定节点">树形排序</option>
+        <select class="layout-mode" id="connector" aria-label="连线样式" title="连接线样式"><option value="curve">曲线</option><option value="elbow">折线</option></select>
+        <select id="layout-mode" class="layout-mode" aria-label="整理方式" title="居中：每层整体居中；树形：子节点围绕父节点展开。选好后点击整理">
+          <option value="smart" title="按列居中，尽量减少交叉；绕开固定节点">居中</option>
+          <option value="tree" title="每层子节点围绕上一级父节点居中；绕开固定节点">树形</option>
         </select>
         <button class="btn" id="btn-auto" title="按所选方式自动整理布局">整理</button>
-        <button class="btn" id="btn-fit" title="适应画布 (Ctrl+0)">适应</button>
       </div>
 
       <div class="group">
@@ -55,18 +57,33 @@
         <button class="btn" id="btn-check" title="检查死路 / 未连接分支 / 孤立节点">检查</button>
       </div>
 
-      <div class="group">
-        <button class="btn" id="btn-import" title="导入 JSON 剧本">导入</button>
-        <button class="btn" id="btn-export" title="导出 JSON 剧本">导出</button>
-        <button class="btn" id="btn-export-png" aria-haspopup="dialog" title="导出整张剧情图：SVG 矢量图或 1–4 倍 PNG">导出图</button>
-        <button class="btn" id="btn-help" aria-haspopup="dialog" title="查看使用说明与快捷键">使用说明</button>
+      <div class="group nav-drop">
+        <button class="btn nav-toggle" id="btn-exports" aria-controls="export-tools" aria-expanded="false">导出</button>
+        <div class="nav-panel" id="export-tools" hidden>
+          <button class="btn" id="btn-export-png" aria-haspopup="dialog" title="导出 SVG 或 1–4 倍 PNG">导出图</button>
+          <button class="btn" id="btn-export" title="导出 JSON 剧本">导出JSON</button>
+        </div>
       </div>
     </div>
 
+    <div class="nav-end">
     <div class="zoomgroup">
       <button class="btn icon" id="btn-zoom-out" title="缩小">−</button>
       <span class="zoom-label" id="zoom-label">100%</span>
       <button class="btn icon" id="btn-zoom-in" title="放大">＋</button>
+    </div>
+    <div class="group nav-drop">
+      <button class="btn nav-toggle" id="btn-settings" aria-controls="settings-tools" aria-expanded="false">设置</button>
+      <div class="nav-panel" id="settings-tools" hidden>
+        <button class="btn" id="btn-help" aria-haspopup="dialog">使用说明</button>
+        <button class="btn" id="check-update">检查更新</button>
+        <div class="update-controls">
+          <span id="update-status" role="status"></span>
+          <button class="btn accent" id="quick-update" hidden>更新</button>
+          <span id="update-fallback"></span>
+        </div>
+      </div>
+    </div>
     </div>
   </header>
 

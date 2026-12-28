@@ -23,8 +23,8 @@ using Microsoft.Web.WebView2.WinForms;
 [assembly: AssemblyTitle("剧情分支编辑器 · Branch Studio")]
 [assembly: AssemblyProduct("Branch Studio")]
 [assembly: AssemblyCompany("XDL")]
-[assembly: AssemblyVersion("1.2.50.0")]
-[assembly: AssemblyFileVersion("1.2.50.0")]
+[assembly: AssemblyVersion("1.2.53.0")]
+[assembly: AssemblyFileVersion("1.2.53.0")]
 
 namespace BranchStudio
 {
@@ -263,14 +263,21 @@ namespace BranchStudio
                 info["dataDir"] = DataDir;
                 info["projectsDir"] = ProjectsDir;
                 info["exportsDir"] = ExportsDir;
+                string upgrade=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"branch-upgrade.txt");
+                if(File.Exists(upgrade)) info["upgrade"]=File.ReadAllText(upgrade).Trim();
                 return info;
+            }
+            if(cmd=="ackUpgrade") {
+                string upgrade=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"branch-upgrade.txt");
+                if(File.Exists(upgrade) && File.ReadAllText(upgrade).Trim()==Str(args,"version")) File.Delete(upgrade);
+                return null;
             }
             if (cmd == "list") return ListProjects();
             if (cmd == "read") return ReadProject(Str(args, "id"));
             if (cmd == "write") { WriteProject(Str(args, "id"), Str(args, "text")); return null; }
             if (cmd == "remove") { RemoveProject(Str(args, "id")); return null; }
-            if (cmd == "setDownloadFolder") { CurrentDownloadFolder=SafeName(Str(args,"folder")); return null; }
-            if (cmd == "save") return SaveExport(Str(args, "name"), Str(args, "text"), Str(args, "base64"), Str(args,"projectFolder"));
+            if (cmd == "setDownloadFolder") { CurrentDownloadFolder=ExportLeaf(Str(args,"id"),Str(args,"folder"),null); return null; }
+            if (cmd == "save") return SaveExport(Str(args, "name"), Str(args, "text"), Str(args, "base64"), ExportLeaf(Str(args,"projectId"),Str(args,"projectFolder"),null));
             if (cmd == "chooseExportDir")
             {
                 Dictionary<string, object> r = new Dictionary<string, object>();
@@ -321,12 +328,58 @@ namespace BranchStudio
             string path=ProjectPath(id); if(!File.Exists(path)) throw new Exception("找不到项目文件："+SafeId(id)+".json");
             return Parse(File.ReadAllText(path,Encoding.UTF8));
         }
+        private static void MoveFolder(string from,string to)
+        {
+            if(from==to) return;
+            if(!String.Equals(from,to,StringComparison.OrdinalIgnoreCase)) { Directory.Move(from,to); return; }
+            string tmp=from+"."+Guid.NewGuid().ToString("N");
+            Directory.Move(from,tmp);
+            try { Directory.Move(tmp,to); } catch { Directory.Move(tmp,from); throw; }
+        }
+        private static bool Plain(string dir) { return Directory.Exists(dir) && (File.GetAttributes(dir)&FileAttributes.ReparsePoint)==0; }
+        private static bool LegacyExport(string dir,string title,string id)
+        {
+            if(!Plain(dir)||File.Exists(Path.Combine(dir,".branch-export-owner"))||File.Exists(Path.Combine(dir,".branch-owner"))) return false;
+            string pattern="^"+System.Text.RegularExpressions.Regex.Escape(title)+@"(?: \(\d+\))?\.(png|svg|json)$";
+            bool found=false;
+            foreach(string f in Directory.GetFiles(dir)) {
+                if(!System.Text.RegularExpressions.Regex.IsMatch(Path.GetFileName(f),pattern,System.Text.RegularExpressions.RegexOptions.IgnoreCase)) continue;
+                if(Path.GetExtension(f).ToLowerInvariant()==".json" && Str(Parse(File.ReadAllText(f)),"id")!=id) return false;
+                found=true;
+            }
+            return found;
+        }
+        private static string ExportLeaf(string id,string title,string previous)
+        {
+            string root=ExportsDir, leaf=SafeName(title).TrimEnd(' ','.'), src=null;
+            if(String.IsNullOrEmpty(id)||SafeId(id)!=id||leaf.Length==0) throw new IOException("无效项目");
+            if(!Directory.Exists(root)) { if(previous!=null) return null; Directory.CreateDirectory(root); }
+            const string marker=".branch-export-owner";
+            foreach(string d in Directory.GetDirectories(root)) {
+                string m=Path.Combine(d,marker);
+                if(Plain(d) && File.Exists(m) && File.ReadAllText(m)==id) { src=d; break; }
+            }
+            if(src==null) {
+                string legacy=previous??leaf, candidate=Path.Combine(root,legacy);
+                if(LegacyExport(candidate,legacy,id) && !ListProjects().Exists(p=>Str(p,"id")!=id && String.Equals(Str(p,"folder"),legacy,StringComparison.OrdinalIgnoreCase))) src=candidate;
+            }
+            if(src==null && previous!=null) return null;
+            string dest=Path.Combine(root,leaf);
+            for(int n=2; !String.Equals(src,dest,StringComparison.OrdinalIgnoreCase) && (Directory.Exists(dest)||File.Exists(dest));n++) dest=Path.Combine(root,leaf+" ("+n+")");
+            if(src==null) Directory.CreateDirectory(dest);
+            string owner=Path.Combine(src??dest,marker);
+            if(!File.Exists(owner)) using(var w=new StreamWriter(new FileStream(owner,FileMode.CreateNew,FileAccess.Write),new UTF8Encoding(false))) w.Write(id);
+            if(src!=null) MoveFolder(src,dest);
+            return Path.GetFileName(dest);
+        }
         private static void WriteProject(string id,string text)
         {
             if(String.IsNullOrEmpty(id) || SafeId(id)!=id) throw new Exception("项目 id 无效");
             Directory.CreateDirectory(ProjectsDir);
             Dictionary<string,object> raw=Parse(text??"{}"); string desired=SafeName(Str(raw,"_folder"));
             if(desired=="branch-studio-export") desired=SafeName(Str(raw,"title"));
+            desired=desired.TrimEnd(' ','.');
+            if(desired.Length==0) throw new IOException("文件夹名称无效");
             string old=ProjectPath(id), dir=ProjectsDir;
             string oldDir=File.Exists(old)?Path.GetDirectoryName(old):"";
             bool oldOwned=File.Exists(Path.Combine(oldDir,".branch-owner")) && File.ReadAllText(Path.Combine(oldDir,".branch-owner"),Encoding.UTF8)==id;
@@ -337,12 +390,20 @@ namespace BranchStudio
                 string oldName=Path.GetFileName(oldDir), suffix=oldName.StartsWith(desired+" (",StringComparison.OrdinalIgnoreCase) && oldName.EndsWith(")")?oldName.Substring(desired.Length+2,oldName.Length-desired.Length-3):"";
                 int parsed; if(String.Equals(oldName,desired,StringComparison.OrdinalIgnoreCase) || (Int32.TryParse(suffix,out parsed) && parsed>=2)) dir=oldDir;
             }
-            if(Directory.Exists(dir) && !String.Equals(dir,oldDir,StringComparison.OrdinalIgnoreCase)) {
+            if((Directory.Exists(dir)||File.Exists(dir)) && !String.Equals(dir,oldDir,StringComparison.OrdinalIgnoreCase)) {
                 string stem=String.IsNullOrEmpty(desired)?"未命名剧本":desired;
-                for(int n=2; Directory.Exists(dir); n++) {
+                for(int n=2; Directory.Exists(dir)||File.Exists(dir); n++) {
                     string owner=Path.Combine(dir,".branch-owner");
                     if(File.Exists(owner) && File.ReadAllText(owner,Encoding.UTF8)==id) break;
                     dir=Path.Combine(ProjectsDir,stem+" ("+n+")");
+                }
+            }
+            string previous=oldDir==ProjectsDir?"":Path.GetFileName(oldDir);
+            if(oldOwned && previous!="" && Plain(oldDir)) {
+                if(String.Equals(previous,desired,StringComparison.OrdinalIgnoreCase)) dir=Path.Combine(ProjectsDir,desired);
+                if(dir!=oldDir && (!Directory.Exists(dir)||String.Equals(dir,oldDir,StringComparison.OrdinalIgnoreCase))) {
+                    MoveFolder(oldDir,dir);
+                    old=Path.Combine(dir,id+".json");
                 }
             }
             Directory.CreateDirectory(dir);
@@ -354,8 +415,9 @@ namespace BranchStudio
             if(File.Exists(old) && !String.Equals(old,path,StringComparison.OrdinalIgnoreCase)) {
                 File.Delete(old);
                 if(oldOwned) { string oldMarker=Path.Combine(oldDir,".branch-owner"); if(File.Exists(oldMarker)) File.Delete(oldMarker); }
-                if(Directory.Exists(oldDir) && Directory.GetFileSystemEntries(oldDir).Length==0) Directory.Delete(oldDir);
+                if(oldDir!=ProjectsDir && Directory.Exists(oldDir) && Directory.GetFileSystemEntries(oldDir).Length==0) Directory.Delete(oldDir);
             }
+            if(previous!="" && previous!=Path.GetFileName(dir)) ExportLeaf(id,desired,previous);
         }
         private static void RemoveProject(string id)
         {

@@ -663,31 +663,91 @@
     async locate(id) {
       return (await this.listFiles()).find(f=>f.split('/').pop()===id+'.json');
     },
+    async child(root,name) {
+      try { return await root.getDirectoryHandle(name); }
+      catch(e) { if(e.name==='NotFoundError') return null; if(e.name==='TypeMismatchError') return false; throw e; }
+    },
+    async marker(dir,key) {
+      try { return await (await (await dir.getFileHandle(key)).getFile()).text(); }
+      catch(e) { if(e.name==='NotFoundError') return null; throw e; }
+    },
+    async put(dir,name,data) {
+      const w=await (await dir.getFileHandle(name,{create:true})).createWritable();
+      await w.write(data); await w.close();
+    },
+    async relocate(root,src,name) {
+      if(src.name===name) return src;
+      const existing=await this.child(root,name);
+      if(existing && await existing.isSameEntry(src)) return src;
+      if(existing!==null) throw Error('目标目录已存在');
+      // Local directory handles generally lack move(). Copy first; never recursively delete the source.
+      const dest=await root.getDirectoryHandle(name,{create:true}), cleanup=[];
+      const copy=async (from,to)=>{
+        for await(const [key,h] of from.entries()) {
+          if(h.kind==='directory') {
+            await copy(h,await to.getDirectoryHandle(key,{create:true}));
+            cleanup.push(()=>from.removeEntry(key));
+          } else {
+            const file=await h.getFile();
+            await this.put(to,key,file);
+            if((await (await to.getFileHandle(key)).getFile()).size!==file.size) throw Error('复制不完整：'+key);
+            cleanup.push(async()=>{
+              const now=await h.getFile();
+              if(now.size!==file.size||now.lastModified!==file.lastModified) throw Error('文件已更改，保留原件：'+key);
+              await from.removeEntry(key);
+            });
+          }
+        }
+      };
+      await copy(src,dest);
+      for(const remove of cleanup) await remove();
+      await root.removeEntry(src.name);
+      return dest;
+    },
+    async exportFolder(id,base,prev) {
+      const root=this.exportDir || (prev?await this.child(await this.need(),'exports'):await this.sub('exports',true));
+      if(!root) return;
+      const marker='.branch-export-owner'; let src=null;
+      for await(const h of root.values()) if(h.kind==='directory' && await this.marker(h,marker)===id) {src=h; break;}
+      if(!src) {
+        const old=prev||base,h=await this.child(root,old);
+        if(h && await this.marker(h,marker)===null && await this.marker(h,'.branch-owner')===null) {
+          const json=await this.marker(h,old+'.json');
+          if(json!==null ? JSON.parse(json).id===id : (await h.getFileHandle(old+'.png').catch(()=>null)||await h.getFileHandle(old+'.svg').catch(()=>null))) src=h;
+        }
+      }
+      if(!src && prev) return;
+      let name=base;
+      for(let i=2;;i++) {
+        const found=await this.child(root,name);
+        if(found===null||found && src && await found.isSameEntry(src)) break;
+        name=base+' ('+i+')';
+      }
+      const dir=src?await this.relocate(root,src,name):await root.getDirectoryHandle(name,{create:true});
+      if(await this.marker(dir,marker)===null) await this.put(dir,marker,id);
+      return dir;
+    },
     async writeProject(file) {
       const root=await this.sub('projects',true), old=await this.locate(file.id);
       const base=folderName(file.title); let dir=base;
-      if(old?.includes('/')) {
-        const prev=old.split('/')[0];
-        try {
-          const h=await root.getDirectoryHandle(prev);
-          const owner=await this.readText(prev+'/.branch-owner').catch(()=>null);
-          if(owner===file.id && (prev===base || prev.indexOf(base+' (')===0)) dir=prev;
-        } catch(_) {}
-      }
+      const prev=old?.includes('/')?old.split('/')[0]:null;
+      const src=prev && await root.getDirectoryHandle(prev);
+      const owned=src && await this.marker(src,'.branch-owner')===file.id;
+      if(owned && prev.startsWith(base) && /^ \(\d+\)$/.test(prev.slice(base.length))) dir=prev;
       for(let i=2;;i++) {
         if(old===dir+'/'+file.id+'.json') break;
-        try {await root.getDirectoryHandle(dir);} catch(e){if(e.name==='NotFoundError') break; if(e.name!=='TypeMismatchError') throw e;}
+        const found=await this.child(root,dir);
+        if(found===null) break;
+        if(found && src && await found.isSameEntry(src)) {dir=prev;break;}
         dir=base+' ('+i+')';
       }
+      if(owned && prev!==dir) await this.relocate(root,src,dir);
       file._folder=dir;
       const path=dir+'/'+file.id+'.json';
       if(old!==path) await this.writeText(dir+'/.branch-owner',file.id);
       await this.writeText(path,JSON.stringify(file,null,2));
-      if(old && old!==path) {
-        const prev=old.split('/')[0], owner=old.includes('/')?await this.readText(prev+'/.branch-owner').catch(()=>null):null;
-        if(owner===file.id) await this.removeProject(old,file.id,true);
-        else await this.removeProject(old,file.id,false);
-      }
+      if(old && old!==path && !owned) await this.removeProject(old,file.id,false);
+      if(prev && prev!==dir) await this.exportFolder(file.id,dir,prev);
     },
     async removeProject(path,id,recursive=true) {
       if(!path) return;
@@ -878,12 +938,17 @@
         await HOST.call('write', { id: id, text: JSON.stringify(file) });
         return;
       }
+      const prior=this.backend==='local' && FSAPI.exportDir && this.listLocal().find(p=>p.id===id);
       this.touchIndex(id, file);
       if (this.useFolder()) {
         const job=(this.queue||Promise.resolve()).catch(()=>{}).then(()=>FSAPI.writeProject(file));
         this.queue=job; await job; return;
       }
       try { localStorage.setItem(DOC_PREFIX + id, JSON.stringify(file)); } catch (e) { /* 空间满了 */ }
+      if(prior && folderName(prior.title)!==file._folder) {
+        this.queue=(this.queue||Promise.resolve()).catch(()=>{}).then(()=>FSAPI.exportFolder(id,file._folder,folderName(prior.title)));
+        await this.queue;
+      }
     },
 
     touchIndex(id, file) {
@@ -908,6 +973,7 @@
 
     /* 只在桌面桥接时编码二进制；大图走 WebView2 的下载事件，仍存到用户的导出目录。 */
     async saveFile(name, payload) {
+      if(this.backend==='host'||this.useFolder()||FSAPI.exportDir) await this.write(PROJ.id,S.doc);
       if (this.backend === 'host') {
         if (payload.blob && payload.blob.size > 8 * 1024 * 1024) return null;
         return await HOST.call('save', {
@@ -919,9 +985,8 @@
         });
       }
       if (FSAPI.exportDir || this.useFolder()) {
-        const d=FSAPI.exportDir || await FSAPI.sub('exports',true);
         const source=this.useFolder()?await FSAPI.locate(PROJ.id):null;
-        const folder=await d.getDirectoryHandle(source?.includes('/')?source.split('/')[0]:folderName(S.doc.title),{create:true});
+        const folder=await FSAPI.exportFolder(PROJ.id,source?.includes('/')?source.split('/')[0]:folderName(S.doc.title));
         const fh=await folder.getFileHandle(name,{create:true}); const w=await fh.createWritable(); await w.write(payload.blob||payload.text||''); await w.close();
         name=folder.name+'/'+name;
         return { path: name };
@@ -2015,6 +2080,7 @@
 
   let edgeRaf = 0;
   function scheduleEdges() {
+    if (!S.doc) return;
     if (edgeRaf) return;
     edgeRaf = requestAnimationFrame(function () {
       edgeRaf = 0;
@@ -2246,8 +2312,7 @@
       '<span class="insp-title">' + esc(d.title || '未命名剧本') + '</span></div>';
     h += '<div class="insp-section"><h3>信息</h3>';
     h += field('剧本名', '<input type="text" data-doc="title" value="' + esc(d.title) + '" placeholder="未命名剧本">');
-    h += field('作者', '<input type="text" data-doc="author" value="' + esc(d.author) + '" placeholder="署名">');
-    h += field('简介', '<textarea data-doc="desc" rows="3" placeholder="一句话说明这个剧本">' + esc(d.desc) + '</textarea>');
+    h += field('简介', '<textarea data-doc="desc" rows="3" placeholder="导出图片时显示在剧本名右侧">' + esc(d.desc) + '</textarea>');
     h += '</div>';
 
     h += '<div class="insp-section"><h3>层间距</h3><div class="layer-gaps">';
@@ -2258,7 +2323,8 @@
     return h;
   }
 
-  const APP_VERSION = '1.2.50';
+  const APP_VERSION = '1.2.53';
+  const VERSION_NOTES = '• 剧本改名时，项目目录和导出目录一起跟随，保留历史导出和附加文件。\n• 同名目录自动区分，避免覆盖其他项目。\n• 手动升级后首次启动显示更新说明，离线也能查看。\n• 新建节点、导出和设置改为下拉菜单，使用说明和检查更新移入设置。\n• 导出图在剧本名右侧显示简介，移除作者输入栏。';
   const RELEASE_REPO = '1485666132/branch-studio';
   const RELEASE_URL = 'https://github.com/' + RELEASE_REPO + '/releases/';
   const pendingKey = 'bs.pendingUpdate';
@@ -2266,22 +2332,69 @@
   function releaseLink(tag) {
     return '<a class="btn" style="color:#78caff" href="' + RELEASE_URL + (tag ? 'tag/' + tag : 'latest') + '" target="_blank" rel="noopener noreferrer">打开发布页</a>';
   }
-  function updateControls() {
-    const quick = $('#quick-update');
-    if (!quick) return;
-    quick.style.display = release || updateError ? '' : 'none';
-    quick.disabled = !!checkingRelease || updateBusy;
-    quick.textContent = updateError ? '检查失败 · 重试' : Store.backend === 'host' ? '更新' : '下载更新';
-    quick.title = updateError || (release ? '更新至 ' + release.tag : '');
-    const fallback = $('#update-fallback');
-    fallback.innerHTML = updateError ? releaseLink('') : '';
-    fallback.style.display = updateError ? '' : 'none';
-    for (const box of $$('.update-controls')) {
-      box.innerHTML = '<button class="btn" id="check-update">' + (updateError ? '重试' : '检查更新') + '</button><span role="status">' + esc(checkingRelease ? '正在检查…' : updateError || updateStatusText) + '</span>' +
-        (release ? '<button class="btn" data-upgrade>' + quick.textContent + '</button>' : '') + (release || updateError ? releaseLink(release?.tag) : '');
-      const check = box.querySelector('#check-update'); check.disabled = !!checkingRelease || updateBusy; check.onclick = latestRelease;
-      if (release) box.querySelector('[data-upgrade]').onclick = beginUpdate;
+  function bindNavMenus() {
+    let current;
+    function close(restore = false) {
+      if (!current) return;
+      const {button,panel} = current;
+      current = null;
+      panel.hidden = true;
+      button.setAttribute('aria-expanded','false');
+      if (restore) button.focus();
     }
+    function position() {
+      if (!current) return;
+      const {button,panel} = current, rect = button.parentElement.getBoundingClientRect();
+      if (button.id !== 'btn-settings') panel.style.width = rect.width + 'px';
+      panel.style.top = (rect.bottom + 9) + 'px';
+      panel.style.maxHeight = Math.max(60,innerHeight - rect.bottom - 18) + 'px';
+      const x = button.id === 'btn-settings' ? rect.right - panel.offsetWidth : rect.left;
+      panel.style.left = Math.max(6,Math.min(x,innerWidth-panel.offsetWidth-6)) + 'px';
+    }
+    for (const button of $$('.nav-toggle')) {
+      const panel = document.getElementById(button.getAttribute('aria-controls'));
+      function show() {
+        close(); current = {button,panel}; panel.hidden = false;
+        button.setAttribute('aria-expanded','true'); position();
+      }
+      button.onclick = () => current?.button === button ? close() : show();
+      button.parentElement.addEventListener('keydown', e => {
+        if (e.key === ' ') { e.stopPropagation(); return; }
+        if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+        e.preventDefault(); e.stopPropagation();
+        if (current?.button !== button) show();
+        const items = Array.from(panel.querySelectorAll('button:not(:disabled),a')).filter(i=>i.getClientRects().length);
+        const index = items.indexOf(document.activeElement);
+        const step = e.key === 'ArrowDown' ? 1 : -1;
+        items[index < 0 ? (step > 0 ? 0 : items.length-1) : (index+step+items.length)%items.length]?.focus();
+      });
+      panel.addEventListener('click', e => {
+        if (e.target.closest('button,a') && !e.target.closest('#check-update')) close();
+      }, true);
+    }
+    function outside(e) { if (current && !current.button.parentElement.contains(e.target)) close(); }
+    document.addEventListener('pointerdown',outside,true);
+    document.addEventListener('focusin',outside,true);
+    document.addEventListener('keydown',e=>{
+      if (current && e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(true); }
+    },true);
+    window.addEventListener('resize',position);
+    window.addEventListener('blur',()=>close());
+    $('#check-update').onclick = latestRelease;
+    $('#quick-update').onclick = beginUpdate;
+  }
+
+  function updateControls() {
+    const button = $('#btn-settings'), check = $('#check-update'), quick = $('#quick-update');
+    button.classList.toggle('has-update',!!release);
+    button.title = release ? '设置 · 有新版本 ' + release.tag : '设置';
+    check.disabled = !!checkingRelease || updateBusy;
+    check.textContent = updateError ? '检查更新 · 重试' : '检查更新';
+    $('#update-status').textContent = 'v' + APP_VERSION + ' · ' + (checkingRelease ? '正在检查…' : updateError || updateStatusText);
+    quick.hidden = !release;
+    quick.disabled = !!checkingRelease || updateBusy;
+    quick.textContent = Store.backend === 'host' ? '更新' : '下载更新';
+    $('#update-fallback').innerHTML = release || updateError ? releaseLink(release?.tag) : '';
   }
   function latestRelease() {
     if (checkingRelease) return checkingRelease;
@@ -2311,13 +2424,25 @@
     localStorage.setItem(pendingKey, JSON.stringify({version:item.tag.replace(/^v/, ''), notes:item.notes}));
   }
   function showCompletedUpdate() {
-    let item;
+    let item,seen,previous;
+    const manual=Store.info?.upgrade || document.querySelector('meta[name="bs-upgrade"]')?.content;
+    const seenKey='bs.updateShown.'+APP_VERSION;
     try {
-      item = JSON.parse(localStorage.getItem(pendingKey));
-      if (!item || item.version !== APP_VERSION) return;
-      localStorage.removeItem(pendingKey);
-    } catch (_) { return; }
+      previous=localStorage.getItem('bs.lastVersion');
+      localStorage.setItem('bs.lastVersion',APP_VERSION);
+      seen=localStorage.getItem(seenKey);
+      item=JSON.parse(localStorage.getItem(pendingKey));
+    } catch (_) {}
+    const pending=item?.version===APP_VERSION;
+    const upgraded=previous && /^\d+\.\d+\.\d+$/.test(previous) && APP_VERSION.split('.').map((v,i)=>Number(v)-Number(previous.split('.')[i])).find(n=>n!==0)>0;
+    if(!pending && (seen || manual!==APP_VERSION && !upgraded)) return;
+    if(!pending || !item.notes?.trim()) item={notes:VERSION_NOTES};
     openModal({title:'更新完成 · v' + APP_VERSION, body:'<h3>本次更新内容</h3><div style="white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.7">' + esc(String(item.notes || '发布者未填写更新说明。')) + '</div>',footer:releaseLink('v' + APP_VERSION) + '<div class="grow"></div><button class="btn" data-close>知道了</button>'});
+    try {
+      localStorage.setItem(seenKey,'1');
+      if(pending) localStorage.removeItem(pendingKey);
+    } catch (_) {}
+    if(Store.info?.upgrade===APP_VERSION) HOST.call('ackUpgrade',{version:APP_VERSION}).catch(()=>{});
   }
   async function beginUpdate() {
     if (!release || checkingRelease || updateBusy) return;
@@ -2357,17 +2482,12 @@
       footer.querySelector('#retry-update').onclick = async () => {
         view.close(); await latestRelease();
         if (release?.tag === item.tag) beginUpdate();
-        else if (!$('.update-controls')) openHelp();
+        else $('#btn-settings').click();
       };
     } finally { updateBusy = false; close.disabled = false; updateControls(); }
   }
   function openHelp() {
-    const mountUpdate = modal => {
-      const foot = modal.querySelector('.modal-foot');
-      foot.insertAdjacentHTML('afterbegin','<span>v' + APP_VERSION + '</span><div class="update-controls" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"></div>');
-      updateControls();
-    };
-    openModal({title:'使用说明',onMount:mountUpdate,wide:true,body:'<div class="help-grid"><section><h4>画布操作</h4><ul><li>拖动画布空白处可平移，滚轮缩放。</li><li>拖节点右侧圆点到目标节点即可连线。</li><li>Ctrl 单击或 Ctrl 框选切换选择；Shift 框选追加。</li><li>双击空白处新建场景，双击节点编辑标题。</li><li>鼠标停在画布边缘可自动平移；Esc 取消当前操作。</li></ul></section><section><h4>快捷键</h4><ul class="keys"><li><span>搜索节点</span><kbd>Ctrl F</kbd></li><li><span>搜索结果切换</span><kbd>↑ / ↓</kbd></li><li><span>撤销 / 重做</span><kbd>Ctrl Z / Ctrl Shift Z</kbd></li><li><span>删除选中</span><kbd>Delete</kbd></li><li><span>复制节点</span><kbd>Ctrl D</kbd></li><li><span>全选</span><kbd>Ctrl A</kbd></li><li><span>适应画布</span><kbd>Ctrl 0</kbd></li><li><span>复制 / 粘贴</span><kbd>Ctrl C / Ctrl V</kbd></li></ul><p>按 Ctrl+F 在顶部搜索节点标题、正文、说话人、选项、条件和变量操作。输入后自动选中并居中显示第一个结果；按 ↑ / ↓ 切换时，每个命中节点都会移到画布中央。点 × 或按 Esc 关闭搜索，节点画布保持清晰。</p></section><section><h4>变量与预览</h4><ul><li>在右侧全局变量中添加整数或布尔变量，并设置初始值。</li><li>选项下方的紫色条件须全部满足。选中后执行右侧操作，进入结局时执行结局操作。通关后可带着当前变量开启下一周目。</li><li>条件节点可配置变量比较，预览按比较结果只开放对应出口。</li><li>每次重新开始预览都会重置到变量初始值。</li></ul></section><section><h4>整理与保存</h4><ul><li>选择整理方式后点「整理」，已固定的节点不会移动。</li><li>智能层级让每层整体居中，按上一层的节点顺序排列各组分支，组内按选项顺序排列。竖向布局从左到右，横向布局从上到下。</li><li>树形排序让每层子节点围绕上一级节点居中展开。横向按每列实际高度、竖向按每行实际宽度收拢短分支。旧项目点「整理」后应用。</li><li>直角折线会自动调整折点，尽量避开相邻分支。中点附近受阻时，会先在其他位置尝试两折连接，再考虑绕行。同一节点通往同一目标的选项仍可合流。</li><li>合并回线与节点至少相隔一格（24 px）。为减少交叉或重叠，回线可以离节点更远。</li><li>项目会自动保存；可用导入、导出 JSON 备份或迁移。</li><li>横向和竖向层间距最少 3 格（72 px），留空使用默认间距。点击「整理」应用。</li><li>每次启动时检查一次 GitHub 正式版，也可点击下方「检查更新」。独立版点击「更新」会保存项目、下载并校验安装包。确认 Windows 授权后自动安装、重启并显示更新说明。手动覆盖安装时，安装器会等待同一位置的编辑器保存并退出；若旧版不支持，请手动保存、退出后重试。浏览器版需手动运行安装包。检查或下载失败可重试或打开发布页。不上传剧本。</li><li>导出图支持 SVG 和高分辨率 PNG。</li></ul></section></div>',footer:'<div class="grow"></div><button class="btn" data-close>知道了</button>'});
+    openModal({title:'使用说明',wide:true,body:'<div class="help-grid"><section><h4>画布操作</h4><ul><li>拖动画布空白处可平移，滚轮缩放。</li><li>拖节点右侧圆点到目标节点即可连线。</li><li>Ctrl 单击或 Ctrl 框选切换选择；Shift 框选追加。</li><li>双击空白处新建场景，双击节点编辑标题。</li><li>鼠标停在画布边缘可自动平移；Esc 取消当前操作。</li></ul></section><section><h4>快捷键</h4><ul class="keys"><li><span>搜索节点</span><kbd>Ctrl F</kbd></li><li><span>搜索结果切换</span><kbd>↑ / ↓</kbd></li><li><span>撤销 / 重做</span><kbd>Ctrl Z / Ctrl Shift Z</kbd></li><li><span>删除选中</span><kbd>Delete</kbd></li><li><span>复制节点</span><kbd>Ctrl D</kbd></li><li><span>全选</span><kbd>Ctrl A</kbd></li><li><span>适应画布</span><kbd>Ctrl 0</kbd></li><li><span>复制 / 粘贴</span><kbd>Ctrl C / Ctrl V</kbd></li></ul><p>按 Ctrl+F 在顶部搜索节点标题、正文、说话人、选项、条件和变量操作。输入后自动选中并居中显示第一个结果；按 ↑ / ↓ 切换时，每个命中节点都会移到画布中央。点 × 或按 Esc 关闭搜索，节点画布保持清晰。</p></section><section><h4>变量与预览</h4><ul><li>在右侧全局变量中添加整数或布尔变量，并设置初始值。</li><li>选项下方的紫色条件须全部满足。选中后执行右侧操作，进入结局时执行结局操作。通关后可带着当前变量开启下一周目。</li><li>条件节点可配置变量比较，预览按比较结果只开放对应出口。</li><li>每次重新开始预览都会重置到变量初始值。</li></ul></section><section><h4>整理与保存</h4><ul><li>选择整理方式后点「整理」，已固定的节点不会移动。</li><li>「居中」让每层整体居中，按上一层的节点顺序排列各组分支，组内按选项顺序排列。竖向布局从左到右，横向布局从上到下。</li><li>「树形」让每层子节点围绕上一级节点居中展开。横向按每列实际高度、竖向按每行实际宽度收拢短分支。旧项目点「整理」后应用。</li><li>折线会自动调整折点，尽量避开相邻分支。中点附近受阻时，会先在其他位置尝试两折连接，再考虑绕行。同一节点通往同一目标的选项仍可合流。</li><li>合并回线与节点至少相隔一格（24 px）。为减少交叉或重叠，回线可以离节点更远。</li><li>从「新建节点」选择节点类型。项目自动保存，从「项目」导入 JSON，从「导出」选择「导出图」或「导出JSON」。</li><li>横向和竖向层间距最少 3 格（72 px），留空使用默认间距。点击「整理」应用。</li><li>每次启动时检查一次 GitHub 正式版，也可在「设置」中点击「检查更新」。独立版点击「更新」会保存项目、下载并校验安装包。确认 Windows 授权后自动安装、重启并显示更新说明。手动覆盖安装时，安装器会等待同一位置的编辑器保存并退出；若旧版不支持，请手动保存、退出后重试。浏览器版需手动运行安装包。检查或下载失败可重试或打开发布页。不上传剧本。</li><li>导出图支持 SVG 和高分辨率 PNG。</li></ul></section></div>',footer:'<div class="grow"></div><button class="btn" data-close>知道了</button>'});
   }
 
   /* ============================ 渲染 · 状态栏 ============================ */
@@ -3270,7 +3390,7 @@
         return;
       }
 
-      // 智能层级按相邻列的连线重心排序，不让回边拉偏正向分支。
+      // 居中按相邻列的连线重心排序，不让回边拉偏正向分支。
       const index = dict(), score = dict();
       const remember = col => col.forEach((n, i) => { index[n.id] = i; });
       cols.forEach(col => {
@@ -3464,7 +3584,7 @@
     commitNow();
     // 有固定节点时也保留视口，避免固定卡片在屏幕上跟着自动缩放跳动。
     if (!count) fitView();
-    const modeName = mode === 'tree' ? '树形排序' : '智能层级';
+    const modeName = mode === 'tree' ? '树形' : '居中';
     if (count) { toast('已按' + modeName + '整理，保留 ' + count + ' 个固定节点。点「适应」查看全图'); return; }
     const extra = (result.components > 1 ? '，分开摆放 ' + result.components + ' 个剧情块' : '') + (result.isolated ? '，' + result.isolated + ' 个未连接节点移到单独区域' : '');
     toast('已按' + modeName + '整理' + extra);
@@ -4079,16 +4199,33 @@
     const viewScale = S.view.scale || 1;
     const family = getComputedStyle(document.body).fontFamily || 'sans-serif';
     const measure = document.createElement('canvas').getContext('2d');
-    const PAD = 56, HEAD = 94;
+    const PAD = 56;
     const routes = edgeRoutes();
     const box = boundsOf(nodes, routes);
     const title = S.doc.title || '未命名剧本';
-    const sub = nodes.length + ' 个节点 · ' + routes.length + ' 条连线' +
-      (S.doc.author ? ' · ' + S.doc.author : '') + ' · Branch Studio 导出';
+    const sub = nodes.length + ' 个节点 · ' + routes.length + ' 条连线 · Branch Studio 导出';
     measure.font = '600 21px ' + family;
     const titleWidth = measure.measureText(title).width;
     measure.font = '400 11.5px ' + family;
-    const contentW = Math.max(box.w, titleWidth, measure.measureText(sub).width);
+    const desc = (S.doc.desc || '').trim();
+    const descOffset = titleWidth + 24;
+    const contentW = Math.max(box.w, titleWidth, measure.measureText(sub).width, desc ? descOffset + 280 : 0);
+    const lines = [];
+    if (desc) {
+      measure.font = '400 14px ' + family;
+      const limit = Math.min(840, contentW - descOffset);
+      for (const paragraph of desc.split(/\r\n?|\n/)) {
+        let line = '';
+        for (const ch of paragraph) {
+          if (line && measure.measureText(line + ch).width > limit) {
+            lines.push(line); line = '';
+          }
+          line += ch;
+        }
+        lines.push(line);
+      }
+    }
+    const HEAD = 94 + Math.max(0,lines.length - 1) * 21;
     const scene = {
       x: Math.floor(box.x) - PAD, y: Math.floor(box.y) - PAD - HEAD,
       w: Math.ceil(box.x + contentW) - Math.floor(box.x) + PAD * 2,
@@ -4122,6 +4259,7 @@
     const left = box.x - 6;
     layer(left, scene.y, contentW + 12, HEAD);
     text(title, left, scene.y + 43, 21, '#eef3fa', 600);
+    lines.forEach((line,i) => text(line, left + descOffset, scene.y + 45 + i * 21, 14, '#bac9de'));
     text(sub, left, scene.y + 68, 11.5, '#98a6ba');
     rule(left, scene.y + HEAD - 12, contentW + 12);
 
@@ -4732,12 +4870,10 @@
     el.statHint = $('#stat-hint');
     el.btnUndo = $('#btn-undo');
     el.btnRedo = $('#btn-redo');
-    el.btnFit = $('#btn-fit');
     el.btnAuto = $('#btn-auto');
     el.layoutMode = $('#layout-mode');
     el.btnPreview = $('#btn-preview');
     el.btnCheck = $('#btn-check');
-    el.btnImport = $('#btn-import');
     el.btnExport = $('#btn-export');
     el.btnExportPng = $('#btn-export-png');
     el.btnHelp = $('#btn-help');
@@ -4786,7 +4922,6 @@
 
     el.btnUndo.addEventListener('click', undo);
     el.btnRedo.addEventListener('click', redo);
-    el.btnFit.addEventListener('click', fitView);
     $('#direction').onchange = function () {
       if (commitTimer) commitNow();
       S.doc.vertical = this.value === 'down';
@@ -4801,7 +4936,6 @@
     el.btnAuto.addEventListener('click', function () { autoLayout(el.layoutMode ? el.layoutMode.value : 'smart'); });
     el.btnPreview.addEventListener('click', openPreview);
     el.btnCheck.addEventListener('click', openCheck);
-    el.btnImport.addEventListener('click', function () { el.fileInput.click(); });
     el.btnExport.addEventListener('click', exportJSON);
     el.btnExportPng.addEventListener('click', openImageExport);
     el.btnHelp.addEventListener('click', openHelp);
@@ -4840,6 +4974,7 @@
   async function boot() {
     cacheEls();
     bindEvents();
+    bindNavMenus();
 
     try {
       await Store.init();
@@ -4891,8 +5026,6 @@
       if (el.statSave) el.statSave.textContent = '已打开「' + (S.doc.title || '未命名剧本') + '」';
     });
     S.initialized = true;
-    el.btnHelp.insertAdjacentHTML('beforebegin','<button class="btn" id="quick-update" style="display:none"></button><span id="update-fallback" style="display:none"></span>');
-    $('#quick-update').onclick = () => updateError ? latestRelease() : beginUpdate();
     showCompletedUpdate();
     latestRelease();
   }

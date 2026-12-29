@@ -23,8 +23,8 @@ using Microsoft.Web.WebView2.WinForms;
 [assembly: AssemblyTitle("剧情分支编辑器 · Branch Studio")]
 [assembly: AssemblyProduct("Branch Studio")]
 [assembly: AssemblyCompany("XDL")]
-[assembly: AssemblyVersion("1.2.53.0")]
-[assembly: AssemblyFileVersion("1.2.53.0")]
+[assembly: AssemblyVersion("1.2.54.0")]
+[assembly: AssemblyFileVersion("1.2.54.0")]
 
 namespace BranchStudio
 {
@@ -656,7 +656,7 @@ namespace BranchStudio
     internal static class DesktopUpdate
     {
         const string Asset = "BranchStudio-Setup-Auto.exe";
-        const string Root = "https://github.com/1485666132/branch-studio/releases/download/";
+        const string Root = "https://github.com/XDL1109/branch-studio/releases/download/";
         internal static bool ValidTag(string tag) {
             if (!System.Text.RegularExpressions.Regex.IsMatch(tag, @"\Av?[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}\z")) return false;
             Version v;
@@ -790,7 +790,7 @@ namespace BranchStudio
                 core.DownloadStarting += OnDownloadStarting;
                 core.WebMessageReceived += OnWebMessage;
                 core.NewWindowRequested += delegate(object newWindowSource, CoreWebView2NewWindowRequestedEventArgs args) {
-                    if (!System.Text.RegularExpressions.Regex.IsMatch(args.Uri, @"\Ahttps://github\.com/1485666132/branch-studio/releases/(latest|tag/v?[0-9]+\.[0-9]+\.[0-9]+)\z")) return;
+                    if (!System.Text.RegularExpressions.Regex.IsMatch(args.Uri, @"\Ahttps://github\.com/XDL1109/branch-studio/releases/(latest|tag/v?[0-9]+\.[0-9]+\.[0-9]+)\z")) return;
                     args.Handled = true;
                     try { Process.Start(new ProcessStartInfo(args.Uri) { UseShellExecute = true }); }
                     catch (Exception) { MessageBox.Show("请在浏览器中打开：" + args.Uri); }

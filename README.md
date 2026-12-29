@@ -2,14 +2,14 @@
 
 用节点和连线编排视觉小说、互动故事与多周目流程。支持条件判断、变量操作、结局奖励和剧情预览。项目保存在本地，无需注册。
 
-## 下载 1.2.53
+## 下载 1.2.54
 
 | 版本 | 适用场景 |
 | --- | --- |
-| [Windows x64 独立版](https://github.com/1485666132/branch-studio/releases/latest/download/BranchStudio-Setup-Auto.exe) | 推荐使用。独立窗口、本地项目文件夹、应用内更新，需要 WebView2 Runtime。 |
-| [浏览器版安装包](https://github.com/1485666132/branch-studio/releases/latest/download/BranchStudio-Web-Setup.exe) | 在默认浏览器中打开，手动安装更新。 |
+| [Windows x64 独立版](https://github.com/XDL1109/branch-studio/releases/latest/download/BranchStudio-Setup-Auto.exe) | 推荐使用。独立窗口、本地项目文件夹、应用内更新，需要 WebView2 Runtime。 |
+| [浏览器版安装包](https://github.com/XDL1109/branch-studio/releases/latest/download/BranchStudio-Web-Setup.exe) | 在默认浏览器中打开，手动安装更新。 |
 
-[发布说明及校验文件](https://github.com/1485666132/branch-studio/releases/latest) · 手动安装只需对应的 EXE，不需要单独下载 `.sig`。安装包采用开发者自签名，Windows 可能提示未知发布者。
+[发布说明及校验文件](https://github.com/XDL1109/branch-studio/releases/latest) · 手动安装只需对应的 EXE，不需要单独下载 `.sig`。安装包采用开发者自签名，Windows 可能提示未知发布者。
 
 ## 功能一览
 
@@ -54,7 +54,11 @@
 
 **整数**适合记录物资数量和好感度，**布尔值**适合记录「是否读过航海日志」这样的事件。给选项设置解锁条件后，预览会显示哪些选项暂时不可选。到达结局后，还可以选择「继承变量开始下一周目」，让玩家凭上一轮找到的线索开启新路线。
 
-## 1.2.53 更新内容
+## 1.2.54 更新内容
+
+更新检查、安装包下载和发行页已迁移至 XDL1109/branch-studio。1.2.53 及更早版本若无法自动更新，请保存项目并退出，再从上方下载对应安装包覆盖安装。
+
+### 1.2.53 更新内容
 
 - 改剧本名时，项目目录和可识别的导出目录跟随改名，保留附加文件与历史导出。同名目录自动加序号，不自动合并旧版本遗留的重复目录。
 - 手动覆盖升级后，首次打开显示更新说明，离线也能查看。

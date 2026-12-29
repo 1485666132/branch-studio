@@ -2323,9 +2323,9 @@
     return h;
   }
 
-  const APP_VERSION = '1.2.53';
-  const VERSION_NOTES = '• 剧本改名时，项目目录和导出目录一起跟随，保留历史导出和附加文件。\n• 同名目录自动区分，避免覆盖其他项目。\n• 手动升级后首次启动显示更新说明，离线也能查看。\n• 新建节点、导出和设置改为下拉菜单，使用说明和检查更新移入设置。\n• 导出图在剧本名右侧显示简介，移除作者输入栏。';
-  const RELEASE_REPO = '1485666132/branch-studio';
+  const APP_VERSION = '1.2.54';
+  const VERSION_NOTES = '更新检查、安装包下载和发行页已迁移至 XDL1109/branch-studio。';
+  const RELEASE_REPO = 'XDL1109/branch-studio';
   const RELEASE_URL = 'https://github.com/' + RELEASE_REPO + '/releases/';
   const pendingKey = 'bs.pendingUpdate';
   let checkingRelease, release = null, updateBusy = false, updateError = '', updateStatusText = '';

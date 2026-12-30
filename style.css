@@ -160,6 +160,13 @@ input, textarea, select { user-select: text; font-family: inherit; }
 /* ---------------------------- 工作区 ---------------------------- */
 
 .workspace { flex: 1; display: flex; min-height: 0; }
+#empty-project:not([hidden]) { display:flex; flex:1; align-items:center; justify-content:center; gap:16px; background:radial-gradient(#26303c 1px,transparent 1px) center/24px 24px #0b1016; }
+#empty-project:not([hidden]) { flex-direction:column; }
+#empty-project .btn { width:180px; justify-content:center; height:42px; padding:0 22px; font-size:15px; }
+.panel-handle { position:relative; z-index:11; }
+#panel-toggle { position:absolute; right:0; top:50%; transform:translateY(-50%); width:24px; height:54px; padding:0; justify-content:center; font-size:22px; border-radius:9px 0 0 9px; background:var(--panel); }
+#inspector[hidden] { display:none; }
+#empty-project:not([hidden]) ~ * { display:none; }
 
 .canvas {
   position: relative; flex: 1; overflow: hidden;

@@ -728,6 +728,7 @@
       return dir;
     },
     async writeProject(file) {
+      if (await Store.folderDeleted(file.id)) throw Error('项目已在回收站');
       const root=await this.sub('projects',true), old=await this.locate(file.id);
       const base=folderName(file.title); let dir=base;
       const prev=old?.includes('/')?old.split('/')[0]:null;
@@ -837,6 +838,28 @@
     return new Date().toLocaleTimeString('zh-CN', { hour12: false });
   }
 
+  const DAY=86400000, DAYS_KEY='bs:trash-days';
+  function validDays(n) { return Number.isInteger(n) && n>=1 && n<=36500; }
+  function trashDays() {
+    try { const n=Number(localStorage.getItem(DAYS_KEY)); return validDays(n)?n:30; } catch { return 30; }
+  }
+  function expires(p) { return Number(p.deletedAt)+(validDays(p.days)?p.days:30)*DAY; }
+  function retentionDialog() {
+    const days=trashDays();
+    const ref=openModal({title:'回收站保留时间',body:`<select class="layout-mode" id="keep-days" aria-label="保留时间" style="width:120px"><option value="1">1 天</option><option value="7">7 天</option><option value="30">30 天</option><option value="custom">自定义</option></select>
+      <label id="custom-days"><input type="number" min="1" max="36500" value="${days}" required style="width:100px"> 天</label>
+      <p class="proj-hint">仅影响之后移入回收站的项目。每个项目从移入时起单独计时。</p>`,footer:'<button class="btn" data-close>取消</button><button class="btn accent" id="save-days">保存</button>'});
+    const select=$('#keep-days'), input=$('#custom-days input');
+    select.value=[1,7,30].includes(days)?String(days):'custom';
+    select.onchange=()=>{$('#custom-days').hidden=select.value!=='custom';}; select.onchange();
+    $('#save-days').onclick=()=>{
+      const n=select.value==='custom'?input.valueAsNumber:Number(select.value);
+      if(!validDays(n)) return toast('请输入 1 至 36500 的整数天数');
+      try { localStorage.setItem(DAYS_KEY,String(n)); ref.close(); toast('回收站保留时间：'+n+' 天'); }
+      catch { toast('无法保存设置'); }
+    };
+  }
+  const HISTORY_KEY = 'branch-studio:has-deletions';
   const Store = {
     backend: 'local',
     info: { name: '', dataDir: '', projectsDir: '', exportsDir: '' },
@@ -901,13 +924,17 @@
             try {
               const raw = JSON.parse(await FSAPI.readText(f));
               const meta=projectMeta(String((raw && raw.id) || f.replace(/\.json$/i, '')), raw);
-              meta.folder=f.includes('/')?f.split('/')[0]:''; if(f.split('/').pop()===meta.id+'.json' && !out.some(p=>p.id===meta.id)) out.push(meta);
+              meta.folder=f.includes('/')?f.split('/')[0]:'';
+              if(f.split('/').pop()===meta.id+'.json' && !out.some(p=>p.id===meta.id)) {
+                meta.deletedAt=await this.folderDeleted(meta.id,meta);
+                out.push(meta);
+              }
             } catch (e) { /* 坏文件跳过 */ }
           }
           return out.sort(byUpdated);
         } catch (e) {
-          /* 文件夹读不了就先退回本地那份 */
-          return this.listLocal();
+          if(e.name==='NotFoundError') return [];
+          throw e;
         }
       }
       return this.listLocal();
@@ -939,12 +966,13 @@
         return;
       }
       const prior=this.backend==='local' && FSAPI.exportDir && this.listLocal().find(p=>p.id===id);
-      this.touchIndex(id, file);
       if (this.useFolder()) {
         const job=(this.queue||Promise.resolve()).catch(()=>{}).then(()=>FSAPI.writeProject(file));
         this.queue=job; await job; return;
       }
-      try { localStorage.setItem(DOC_PREFIX + id, JSON.stringify(file)); } catch (e) { /* 空间满了 */ }
+      if(this.listLocal().some(p=>p.id===id && p.deletedAt)) throw Error('项目已在回收站');
+      localStorage.setItem(DOC_PREFIX + id, JSON.stringify(file));
+      this.touchIndex(id, file);
       if(prior && folderName(prior.title)!==file._folder) {
         this.queue=(this.queue||Promise.resolve()).catch(()=>{}).then(()=>FSAPI.exportFolder(id,file._folder,folderName(prior.title)));
         await this.queue;
@@ -959,16 +987,75 @@
       let at = -1;
       for (let i = 0; i < idx.length; i++) if (idx[i] && idx[i].id === id) { at = i; break; }
       if (at >= 0) idx[at] = meta; else idx.unshift(meta);
-      try { localStorage.setItem(IDX_KEY, JSON.stringify(idx.slice(0, 200))); } catch (e) { /* 满了就算了 */ }
+      localStorage.setItem(IDX_KEY, JSON.stringify(idx));
     },
 
-    async remove(id) {
-      if (!id) return;
-      if (this.backend === 'host') { await HOST.call('remove', {id}); return; }
-      if(this.useFolder()) {await this.queue; await FSAPI.removeProject(await FSAPI.locate(id),id);}
-      localStorage.removeItem(DOC_PREFIX + id);
-      const rest = this.listLocal().filter(function (p) { return p.id !== id; });
-      try { localStorage.setItem(IDX_KEY, JSON.stringify(rest)); } catch (e) { /* 忽略 */ }
+    async folderDeleted(id,meta) {
+      const bin=await FSAPI.child(await FSAPI.need(),'.branch-trash');
+      const [stamp,days]=String(bin && await FSAPI.marker(bin,id+'.time')).split(':');
+      if(meta && validDays(+days)) meta.days=+days;
+      return Number.isSafeInteger(+stamp) && +stamp>0 ? +stamp : 0;
+    },
+
+    async hasHistory() {
+      if(this.backend==='host') return HOST.call('hasHistory');
+      if(this.useFolder()) return !!await FSAPI.child(await FSAPI.need(),'.branch-trash');
+      return !!localStorage.getItem(HISTORY_KEY);
+    },
+
+    async erase(id) {
+      if(this.backend==='host') return HOST.call('erase',{id});
+      await this.queue?.catch(()=>{});
+      if(!(await this.list()).some(p=>p.id===id&&!p.deletedAt)) throw Error('项目状态已变化');
+      if(this.useFolder()) {
+        const path=await FSAPI.locate(id);
+        const raw=JSON.parse(await FSAPI.readText(path));
+        if((raw.id && raw.id!==id)||!Array.isArray(raw.nodes)) throw Error('项目不匹配');
+        await FSAPI.sub('.branch-trash',true);
+        return FSAPI.removeProject(path,id,false);
+      }
+      localStorage.setItem(HISTORY_KEY,'1');
+      localStorage.setItem(IDX_KEY,JSON.stringify(this.listLocal().filter(p=>p.id!==id)));
+      localStorage.removeItem(DOC_PREFIX+id);
+    },
+
+    async recycle(id,restore=false,days=trashDays()) {
+      if(this.backend==='host') return HOST.call(restore?'restore':'trash',{id,days});
+      await this.queue?.catch(()=>{});
+      const all=await this.list(), item=all.find(p=>p.id===id);
+      if(!item || !!item.deletedAt!==restore) throw Error('项目状态已变化');
+      if(restore && Date.now()>=expires(item)) throw Error('已超过保留期限');
+      if(this.useFolder()) {
+        const bin=await FSAPI.sub('.branch-trash',true);
+        if(restore) await bin.removeEntry(id+'.time');
+        else await FSAPI.put(bin,id+'.time',Date.now()+':'+days);
+      } else {
+        localStorage.setItem(HISTORY_KEY,'1');
+        if(restore) { delete item.deletedAt; delete item.days; } else { item.deletedAt=Date.now(); item.days=days; }
+        localStorage.setItem(IDX_KEY,JSON.stringify(all));
+      }
+    },
+
+    async purge() {
+      if(this.backend==='host') return HOST.call('purge');
+      const folder=this.useFolder();
+      if(!await this.hasHistory()) return;
+      for(const p of await this.list()) {
+        if(!p.deletedAt || Date.now()<expires(p) || folder!==this.useFolder()) continue;
+        if(folder) {
+          const path=await FSAPI.locate(p.id);
+          if(!path || await this.folderDeleted(p.id)!==p.deletedAt) continue;
+          const raw=JSON.parse(await FSAPI.readText(path));
+          if((raw.id && raw.id!==p.id) || !Array.isArray(raw.nodes)) continue;
+          await FSAPI.removeProject(path,p.id,false);
+          await (await FSAPI.sub('.branch-trash',false)).removeEntry(p.id+'.time');
+        } else {
+          const idx=this.listLocal();
+          if(!idx.some(x=>x.id===p.id && x.deletedAt===p.deletedAt)) continue;
+          localStorage.removeItem(DOC_PREFIX+p.id);
+          localStorage.setItem(IDX_KEY,JSON.stringify(idx.filter(x=>x.id!==p.id)));
+        }
+      }
     },
 
     /* 只在桌面桥接时编码二进制；大图走 WebView2 的下载事件，仍存到用户的导出目录。 */
@@ -1014,7 +1101,7 @@
       const prev = this.backend;
       this.backend = 'fs';
       try {
-        const local = this.listLocal();
+        const local = this.listLocal().filter(p=>!p.deletedAt);
         for (let i = 0; i < local.length; i++) {
           let doc = null;
           try { doc = this.readLocal(local[i].id); } catch (e) { continue; }
@@ -1051,28 +1138,27 @@
 
   /* ============================ 项目（多剧本） ============================ */
 
-  const PROJ = { id: '', list: [], ready: false };
+  const PROJ = { id: '', list: [], trash: [], ready: false, busy:false };
 
   function updateProjectLabel() {
-    const name = (S && S.doc && S.doc.title) ? S.doc.title : '未命名剧本';
+    const name = PROJ.id ? S.doc.title || '未命名剧本' : '无项目';
     if (el.projName) el.projName.textContent = name;
     if (el.btnProjects) el.btnProjects.setAttribute('title', '当前项目：' + name + '（点这里切换）');
     document.title = name + ' · 剧情分支编辑器';
   }
 
   async function refreshProjects() {
-    try {
-      PROJ.list = await Store.list();
-    } catch (e) {
-      PROJ.list = [];
-    }
+    const all=await Store.list();
+    PROJ.list=all.filter(p=>!p.deletedAt);
+    PROJ.trash=all.filter(p=>p.deletedAt).sort((a,b)=>b.deletedAt-a.deletedAt);
     PROJ.ready = true;
     return PROJ.list;
   }
 
   async function saveBeforeInstall() {
-    if (!S.initialized || !PROJ.id || Store.backend !== 'host' || activeDrag)
+    if (!S.initialized || PROJ.busy || Store.backend !== 'host' || activeDrag)
       throw Error('请等待项目打开并完成当前操作，再重试安装');
+    if (!PROJ.id) return;
     document.activeElement?.blur();
     commitNow();
     clearTimeout(saveTimer); saveTimer = null;
@@ -1152,6 +1238,7 @@
   let saveTimer = null;
 
   function autosave() {
+    if (!PROJ.id || PROJ.busy) return;
     updateProjectLabel();
     if (saveTimer) clearTimeout(saveTimer);
     saveTimer = setTimeout(function () { flushSave(); }, 700);
@@ -1182,16 +1269,62 @@
             ? '<button class="mini" disabled>在用</button>'
             : '<button class="mini" data-pv-open="' + esc(p.id) + '">打开</button>') +
           '<button class="mini" data-pv-rename="' + esc(p.id) + '">改名</button>' +
-          (cur ? '' : '<button class="mini danger" data-pv-del="' + esc(p.id) + '">删除</button>') +
+          '<button class="mini danger" data-pv-del="' + esc(p.id) + '">删除</button>' +
         '</div>' +
       '</div>';
     }).join('');
   }
 
-  async function openProjects() {
-    await refreshProjects();
+  function emptyProject() {
+    PROJ.id='';
+    clearTimeout(saveTimer); clearTimeout(commitTimer); saveTimer=commitTimer=null;
+    closeNodeSearch(); closeContextMenu();
+    S.doc={...blankDoc(),nodes:[]}; S.sel=new Set(); S.selEdgeId=null;
+    $('#empty-project').hidden=false;
+    el.nodes.replaceChildren(); el.edgeLayer.replaceChildren(); el.inspector.replaceChildren();
+    initHistory(); updateProjectLabel(); updateStatus();
+    el.statSave.textContent=''; el.statHint.textContent='请新建项目'; el.statHint.classList.remove('warn');
+    el.zoomLabel.textContent='—';
+    for(const s of $$('.layout-mode')) s.selectedIndex=0;
+  }
+
+  async function changeTrash(id,restore,ref,erase=false,days=trashDays()) {
+    if(PROJ.busy) return;
+    PROJ.busy=true;
+    const current=id===PROJ.id;
+    try {
+      if(current) {
+        commitNow(); clearTimeout(saveTimer); saveTimer=null;
+        await Store.write(id,S.doc);
+      }
+      if(erase) await Store.erase(id); else await Store.recycle(id,restore,days);
+      if(current) {
+        emptyProject(); await rememberProject();
+        try { localStorage.removeItem(STORE_KEY); } catch {}
+      }
+      await refreshProjects();
+      if(!PROJ.id) {
+        for(const p of restore ? [{id}] : PROJ.list) if(await switchProject(p.id)) break;
+      }
+      ref.close(); toast(erase?'已彻底删除项目':restore?'已还原项目':`已移入回收站，${days} 天内可还原`);
+    } catch(err) { toast('操作失败：'+err.message); }
+    finally { PROJ.busy=false; }
+  }
+
+  let cleaning=null;
+  function cleanExpired() {
+    if(!cleaning) cleaning=Store.purge().catch(err=>{console.warn('清理回收站失败',err);}).finally(()=>{cleaning=null;});
+    return cleaning;
+  }
+  async function openProjects(bin=false) {
+    try { await cleanExpired(); await refreshProjects(); }
+    catch(err) { toast('读取项目失败：'+err.message); return; }
     const hasTs = PROJ.list.length;
-    const body =
+    const body = bin ? `<div class="proj-box"><div class="proj-tools"><button class="btn" data-pv="back">← 返回项目</button></div>
+      <div class="proj-hint">新移入的项目保留 ${trashDays()} 天。已有项目按各自期限清理，已导出文件不受影响。</div>
+      <div class="proj-list">${PROJ.trash.map(p=>`<div class="proj-row"><div class="proj-main"><div class="proj-title">${esc(p.title)}</div>
+      <div class="proj-meta">删除于 ${new Date(p.deletedAt).toLocaleString('zh-CN')} · ${new Date(expires(p)).toLocaleString('zh-CN')} 到期 · 剩余 ${Math.max(0,Math.ceil((expires(p)-Date.now())/DAY))} 天</div></div>
+      <button class="mini" data-restore="${esc(p.id)}">还原</button></div>`).join('') || '<div class="proj-empty">回收站为空</div>'}</div></div>` :
       '<div class="proj-box">' +
         '<div class="proj-where">' +
           '<div><span class="proj-k">数据文件夹</span><span class="proj-v">' + esc(Store.label()) + '</span></div>' +
@@ -1200,6 +1333,7 @@
         '<div class="proj-tools">' +
           '<button class="btn" data-pv="new">新建项目</button>' +
           '<button class="btn" data-pv="import">导入 JSON</button>' +
+          '<button class="btn" data-pv="trash">回收站（'+PROJ.trash.length+'）</button>' +
           (Store.backend === 'host' ? '<button class="btn" data-pv="opendir">打开数据文件夹</button>' : '') +
           (Store.backend === 'host' ? '<button class="btn" data-pv="openexp">打开导出文件夹</button>' : '') +
           (Store.backend === 'local' && FSAPI.supported ? '<button class="btn" data-pv="connect">连接文件夹…</button>' : '') +
@@ -1214,10 +1348,10 @@
       '</div>';
 
     const ref = openModal({
-      title: '项目',
+      title: bin?'回收站':'项目',
       wide: true,
       body: body,
-      footer: '<span class="modal-note">切换项目不会清空当前剧本：先存盘，再打开另一个。</span>' +
+      footer: '<span class="modal-note">'+(bin?'还原后可在项目列表中找到。':'切换项目前会自动保存。')+'</span>' +
         '<div class="grow"></div><button class="btn" data-close>关闭</button>',
       onMount: function (modal) {
         modal.querySelector('.modal-body').addEventListener('click', async function (e) {
@@ -1227,6 +1361,9 @@
           const rnId = b.getAttribute('data-pv-rename');
           const delId = b.getAttribute('data-pv-del');
           const act = b.getAttribute('data-pv');
+          if(PROJ.busy) return;
+          if(act==='trash'||act==='back') {ref.close(); return openProjects(act==='trash');}
+          if(b.dataset.restore) return changeTrash(b.dataset.restore,true,ref);
 
           if (openId) {
             const ok = await switchProject(openId);
@@ -1240,17 +1377,10 @@
           }
           if (delId) {
             const p = PROJ.list.filter(function (x) { return x.id === delId; })[0];
-            showConfirm('删除项目「' + (p ? p.title : '') + '」？将永久删除项目源目录及里面的所有文件，保留已导出文件。', '删除', async function () {
-              try {
-                await Store.remove(delId);
-                await refreshProjects();
-                toast('已删除');
-              } catch (err) {
-                toast('删除失败：' + (err && err.message ? err.message : '未知'));
-              }
-              ref.close();
-              openProjects();
-            });
+            const days=trashDays();
+            const choice=openModal({title:'删除项目',body:`如何删除「${esc(p.title)}」？移入回收站后 ${days} 天内可还原。附件和导出文件保留。`,footer:'<button class="btn" data-close>取消</button><button class="btn" style="color:#ff8fa3" id="erase-project">彻底删除</button><button class="btn accent" id="cf-ok">移入回收站</button>'});
+            $('#cf-ok').onclick=()=>{choice.close();changeTrash(delId,false,ref,false,days);};
+            $('#erase-project').onclick=()=>{choice.close();showConfirm('彻底删除「'+p.title+'」？此操作无法撤销，项目不会进入回收站。','确认彻底删除',()=>changeTrash(delId,false,ref,true));};
             return;
           }
           if (act === 'new') {
@@ -1259,6 +1389,7 @@
             return;
           }
           if (act === 'import') {
+            ref.close();
             el.fileInput.click();
             return;
           }
@@ -2328,7 +2459,7 @@
     return h;
   }
 
-  const APP_VERSION = '1.2.57';
+  const APP_VERSION = '1.2.58';
   const VERSION_NOTES = '横向布局中，节点的输入点移到左侧中点，场景节点的输出点移到右侧中点。节点高度变化时，连线端点会跟随调整。竖向布局不变。';
   const RELEASE_REPO = 'XDL1109/branch-studio';
   const RELEASE_URL = 'https://github.com/' + RELEASE_REPO + '/releases/';
@@ -3037,28 +3168,8 @@
 
   function duplicateSelected() {
     if (!S.sel.size) return;
-    const ids = Array.from(S.sel);
-    const map = {};
-    const created = [];
-    ids.forEach((id) => {
-      const src = nodeById(id);
-      if (!src) return;
-      const copy = JSON.parse(JSON.stringify(src));
-      copy.id = uid('n');
-      copy.x += 48;
-      copy.y += 48;
-      copy.options = (copy.options || []).map(function (o) {
-        return { id: uid('o'), text: o.text };
-      });
-      map[src.id] = copy;
-      S.doc.nodes.push(copy);
-      created.push(copy.id);
-    });
-    S.sel = new Set(created);
-    S.selEdgeId = null;
-    render();
-    commitNow();
-    toast('已复制 ' + created.length + ' 个节点');
+    pasteNodes(null,selectedGraph());
+    toast('已复制 ' + S.sel.size + ' 个节点');
   }
 
   function changeType(n, type) {
@@ -3811,30 +3922,38 @@
 
   let clipboard = null;
 
+  function selectedGraph() {
+    const nodes=selectedNodes();
+    const edges=S.doc.edges.filter(e=>S.sel.has(e.from) && S.sel.has(e.to));
+    return JSON.parse(JSON.stringify({nodes,edges}));
+  }
+
   function copySelected() {
     const ns = selectedNodes();
     if (!ns.length) return;
-    clipboard = JSON.parse(JSON.stringify(ns));
+    clipboard = selectedGraph();
     toast('已复制 ' + ns.length + ' 个节点');
   }
 
-  function pasteNodes(world) {
-    if (!clipboard || !clipboard.length) return;
-    const minX = Math.min.apply(null, clipboard.map((n) => n.x));
-    const minY = Math.min.apply(null, clipboard.map((n) => n.y));
-    const map = {};
-    const created = [];
-    clipboard.forEach(function (src) {
-      const copy = JSON.parse(JSON.stringify(src));
-      copy.id = uid('n');
-      copy.x = Math.round(src.x - minX + (world ? world.x : minX));
-      copy.y = Math.round(src.y - minY + (world ? world.y : minY));
-      copy.options = (copy.options || []).map((o) => ({ id: uid('o'), text: o.text }));
-      map[src.id] = copy;
-      S.doc.nodes.push(copy);
-      created.push(copy.id);
-    });
-    S.sel = new Set(created);
+  function pasteNodes(world,graph=clipboard) {
+    if (!graph?.nodes.length) return;
+    const {nodes,edges}=JSON.parse(JSON.stringify(graph));
+    const dx=world?Math.round(world.x-Math.min(...nodes.map(n=>n.x))):48;
+    const dy=world?Math.round(world.y-Math.min(...nodes.map(n=>n.y))):48;
+    const ids=new Map(), ports=new Map();
+    for(const n of nodes) {
+      const remap=new Map();
+      ports.set(n.id,remap);
+      ids.set(n.id,n.id=uid('n'));
+      n.x+=dx; n.y+=dy;
+      for(const o of n.options||[]) remap.set(o.id,o.id=uid('o'));
+      S.doc.nodes.push(n);
+    }
+    for(const e of edges) {
+      const fromPort=ports.get(e.from).get(e.fromPort)??e.fromPort;
+      S.doc.edges.push({...e,id:uid('e'),from:ids.get(e.from),to:ids.get(e.to),fromPort});
+    }
+    S.sel = new Set(ids.values());
     S.selEdgeId = null;
     render();
     commitNow();
@@ -4682,6 +4801,7 @@
   /* ============================ 文件：新建 / 示例 / 导入 / 导出 ============================ */
 
   function setDoc(doc, opts) {
+    $('#empty-project').hidden=true;
     if (activeDrag) activeDrag.cancel();
     opts = opts || {};
     S.doc = normalizeDoc(doc);
@@ -4789,6 +4909,10 @@
   }
 
   function onKeyDown(e) {
+    if(!PROJ.id && e.key!=='Escape') {
+      if((e.ctrlKey||e.metaKey) && !isTyping() && /^[fvzady0=\-]$/i.test(e.key)) { e.preventDefault(); toast('请新建项目'); }
+      return;
+    }
     if (updateBusy) { e.preventDefault(); return; }
     if ($('#image-export') && e.key !== 'Escape') return;
     if (activeDrag) {
@@ -4890,6 +5014,26 @@
   }
 
   function bindEvents() {
+    $('#empty-new').onclick=newDocument;
+    $('#trash-settings').onclick=retentionDialog;
+    $('#empty-open').onclick=()=>openProjects();
+    $('#panel-toggle').onclick=function(){
+      el.inspector.hidden=!el.inspector.hidden;
+      this.title=el.inspector.hidden?'展开右侧面板':'隐藏右侧面板';
+      this.textContent=el.inspector.hidden?'‹':'›';
+      this.setAttribute('aria-expanded',String(!el.inspector.hidden));
+      scheduleEdges();
+    };
+    $('#empty-import').onclick=()=>el.fileInput.click();
+    for(const type of ['mousedown','click','keydown','change','input']) {
+      $('.topbar').addEventListener(type,e=>{
+        if(PROJ.id || !e.target.closest('.tools,.zoomgroup') || e.target.closest('#btn-projects')) return;
+        if(type==='keydown' && ['Tab','Escape'].includes(e.key)) return;
+        e.preventDefault(); e.stopImmediatePropagation();
+        if(e.target.matches('select')) e.target.selectedIndex=0;
+        toast('请新建项目');
+      },true);
+    }
     el.canvas.addEventListener('pointerdown', onPointerDown);
 
     el.canvas.addEventListener('wheel', function (e) {
@@ -4971,6 +5115,7 @@
     });
 
     window.addEventListener('beforeunload', function () {
+      if(!PROJ.id || PROJ.busy) return;
       try { localStorage.setItem(STORE_KEY, snapshot()); } catch (err) { /* 兜底备份 */ }
       if (PROJ.id) {
         try { Store.write(PROJ.id, S.doc); } catch (err) { /* 已经关了 */ }
@@ -4991,9 +5136,12 @@
       console.error('Store.init 失败', e);
     }
 
-    let doc = null;
+    let doc = null, first=false;
     try {
+      setInterval(()=>{if(!PROJ.busy) cleanExpired();},3600000);
+      await cleanExpired();
       await refreshProjects();
+      first=!PROJ.list.length && !PROJ.trash.length && !await Store.hasHistory();
       if (PROJ.list.length) {
         let last = null;
         try { last = await IDB.get('lastProject'); } catch (e) { last = null; }
@@ -5008,8 +5156,11 @@
       doc = null;
     }
 
+    if (!doc && !first) {
+      emptyProject(); S.initialized=true; showCompletedUpdate(); latestRelease(); return;
+    }
     if (!doc) {
-      /* 第一次跑（或文件被删了）：把老版本那份接过来，没有就用示例 */
+      /* 首次启动才迁移示例 */
       doc = takeLegacyDoc();
       PROJ.id = newProjectId();
       S.doc = doc;
@@ -5022,6 +5173,7 @@
       S.doc = doc;
     }
 
+    $('#empty-project').hidden=true;
     render();
     initHistory();
     applyView();

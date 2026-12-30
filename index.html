@@ -75,6 +75,7 @@
     <div class="group nav-drop">
       <button class="btn nav-toggle" id="btn-settings" aria-controls="settings-tools" aria-expanded="false">设置</button>
       <div class="nav-panel" id="settings-tools" hidden>
+        <button class="btn" id="trash-settings">回收站保留时间</button>
         <button class="btn" id="btn-help" aria-haspopup="dialog">使用说明</button>
         <button class="btn" id="check-update">检查更新</button>
         <div class="update-controls">
@@ -90,6 +91,11 @@
   <div class="search-dock" id="search-dock" hidden></div>
 
   <main class="workspace">
+    <div id="empty-project" hidden>
+      <button class="btn accent" id="empty-new">新建项目</button>
+      <button class="btn" id="empty-import">导入项目</button>
+      <button class="btn" id="empty-open">打开已有项目</button>
+    </div>
     <div class="canvas" id="canvas">
       <div class="world" id="world">
         <svg class="edges" id="edges">
@@ -112,6 +118,7 @@
       <div class="canvas-hint" id="canvas-hint">拖空白处平移 · Ctrl 单击增选 · Ctrl / Shift 框选 · 拖圆点连线 · 拖至边缘自动平移 · 滚轮缩放 · 右键菜单</div>
     </div>
 
+    <div class="panel-handle"><button id="panel-toggle" class="btn" aria-controls="inspector" aria-expanded="true" title="隐藏右侧面板">›</button></div>
     <aside class="inspector" id="inspector"></aside>
   </main>
 

@@ -23,8 +23,8 @@ using Microsoft.Web.WebView2.WinForms;
 [assembly: AssemblyTitle("剧情分支编辑器 · Branch Studio")]
 [assembly: AssemblyProduct("Branch Studio")]
 [assembly: AssemblyCompany("XDL")]
-[assembly: AssemblyVersion("1.2.57.0")]
-[assembly: AssemblyFileVersion("1.2.57.0")]
+[assembly: AssemblyVersion("1.2.58.0")]
+[assembly: AssemblyFileVersion("1.2.58.0")]
 
 namespace BranchStudio
 {
@@ -275,7 +275,15 @@ namespace BranchStudio
             if (cmd == "list") return ListProjects();
             if (cmd == "read") return ReadProject(Str(args, "id"));
             if (cmd == "write") { WriteProject(Str(args, "id"), Str(args, "text")); return null; }
-            if (cmd == "remove") { RemoveProject(Str(args, "id")); return null; }
+            if (cmd == "trash" || cmd == "remove") return TrashProject(Str(args, "id"),Num(args,"days"));
+            if (cmd == "erase") {
+                string id=Str(args,"id"), path=ProjectPath(id);
+                if(!Plain(ProjectsDir) || FindTrash(id)!=null || !MatchesProject(path,id)) throw new IOException("项目状态已变化");
+                RememberTrash(); File.Delete(path); return null;
+            }
+            if (cmd == "restore") { RestoreProject(Str(args, "id")); return null; }
+            if (cmd == "purge") return PurgeProjects();
+            if (cmd == "hasHistory") return File.Exists(HistoryFile) || System.Linq.Enumerable.Any(TrashFiles());
             if (cmd == "setDownloadFolder") { CurrentDownloadFolder=ExportLeaf(Str(args,"id"),Str(args,"folder"),null); return null; }
             if (cmd == "save") return SaveExport(Str(args, "name"), Str(args, "text"), Str(args, "base64"), ExportLeaf(Str(args,"projectId"),Str(args,"projectFolder"),null));
             if (cmd == "chooseExportDir")
@@ -295,6 +303,7 @@ namespace BranchStudio
             string direct=Path.Combine(ProjectsDir,safe+".json");
             if(File.Exists(direct)) return direct;
             foreach(string d in Directory.GetDirectories(ProjectsDir)) {
+                if(!Plain(d) || File.Exists(Path.Combine(d,".branch-export-owner"))) continue;
                 string candidate=Path.Combine(d,safe+".json");
                 if(File.Exists(candidate)) return candidate;
             }
@@ -304,19 +313,25 @@ namespace BranchStudio
         {
             List<Dictionary<string, object>> list=new List<Dictionary<string, object>>();
             Directory.CreateDirectory(ProjectsDir);
-            foreach(string f in Directory.GetFiles(ProjectsDir,"*.json",SearchOption.TopDirectoryOnly)) AddProject(list,f);
-            foreach(string d in Directory.GetDirectories(ProjectsDir))
-                foreach(string f in Directory.GetFiles(d,"*.json",SearchOption.TopDirectoryOnly)) AddProject(list,f);
+            foreach(var entry in TrashFiles()) AddProject(list,entry.Path,entry.DeletedAt,entry.Days);
+            foreach(string d in ProjectDirs())
+                foreach(string f in Directory.GetFiles(d,"*.json")) AddProject(list,f,0);
             list.Sort(delegate(Dictionary<string, object> a,Dictionary<string, object> b){return Convert.ToInt64(b["updatedAt"]).CompareTo(Convert.ToInt64(a["updatedAt"]));});
             return list;
         }
-        private static void AddProject(List<Dictionary<string, object>> list,string f)
+        private static void AddProject(List<Dictionary<string, object>> list,string f,long deletedAt,long days=30)
         {
             try {
+                if((File.GetAttributes(f)&FileAttributes.ReparsePoint)!=0) return;
                 Dictionary<string, object> raw=Parse(File.ReadAllText(f,Encoding.UTF8));
-                string id=Str(raw,"id"); if(String.IsNullOrEmpty(id)) id=Path.GetFileNameWithoutExtension(f);
+                string id=Str(raw,"id");
+                string stem=Path.GetFileNameWithoutExtension(f);
+                if(deletedAt!=0) stem=Path.GetFileNameWithoutExtension(stem);
+                if(String.IsNullOrEmpty(id) && raw.ContainsKey("nodes")) id=stem;
+                if(String.IsNullOrEmpty(id) || id!=stem || SafeId(id)!=id) return;
                 if(list.Exists(delegate(Dictionary<string, object> x){return Str(x,"id")==id;})) return;
                 Dictionary<string, object> m=new Dictionary<string, object>();
+                if(deletedAt!=0) { m["deletedAt"]=deletedAt; m["days"]=days; }
                 m["id"]=id; m["title"]=String.IsNullOrEmpty(Str(raw,"title"))?"未命名剧本":Str(raw,"title");
                 m["updatedAt"]=Num(raw,"updatedAt"); m["folder"]=Path.GetFileName(Path.GetDirectoryName(f));
                 object nodes=raw.ContainsKey("nodes")?raw["nodes"]:null, edges=raw.ContainsKey("edges")?raw["edges"]:null;
@@ -376,7 +391,9 @@ namespace BranchStudio
         {
             if(String.IsNullOrEmpty(id) || SafeId(id)!=id) throw new Exception("项目 id 无效");
             Directory.CreateDirectory(ProjectsDir);
+            if(FindTrash(id)!=null) throw new IOException("项目在回收站中，请先还原");
             Dictionary<string,object> raw=Parse(text??"{}"); string desired=SafeName(Str(raw,"_folder"));
+            if(Str(raw,"id")!=id) throw new IOException("项目 id 不匹配");
             if(desired=="branch-studio-export") desired=SafeName(Str(raw,"title"));
             desired=desired.TrimEnd(' ','.');
             if(desired.Length==0) throw new IOException("文件夹名称无效");
@@ -419,13 +436,83 @@ namespace BranchStudio
             }
             if(previous!="" && previous!=Path.GetFileName(dir)) ExportLeaf(id,desired,previous);
         }
-        private static void RemoveProject(string id)
+        // 原地重命名，保留原始字节和附件。只认专用后缀，不信任导入 JSON 中的 deletedAt。
+        private const string TrashSuffix=".branch-trash";
+        private static string HistoryFile { get { return Path.Combine(DataDir,".branch-trash-history"); } }
+        private static long NowMs() { return (DateTime.UtcNow.Ticks-621355968000000000L)/TimeSpan.TicksPerMillisecond; }
+        private sealed class TrashEntry { internal string Id, Path; internal long DeletedAt, Days; }
+        private static IEnumerable<string> ProjectDirs()
         {
-            string path=ProjectPath(id); if(!File.Exists(path)) return;
-            string dir=Path.GetDirectoryName(path), marker=Path.Combine(dir,".branch-owner");
-            bool owned=File.Exists(marker) && File.ReadAllText(marker,Encoding.UTF8)==id;
-            if(owned && dir!=ProjectsDir) Directory.Delete(dir,true);
-            else {File.Delete(path); if(Directory.Exists(dir) && Directory.GetFileSystemEntries(dir).Length==0) Directory.Delete(dir);}
+            if(!Plain(ProjectsDir)) yield break;
+            yield return ProjectsDir;
+            foreach(string d in Directory.GetDirectories(ProjectsDir))
+                if(Plain(d) && !File.Exists(Path.Combine(d,".branch-export-owner"))) yield return d;
+        }
+        private static IEnumerable<TrashEntry> TrashFiles()
+        {
+            foreach(string dir in ProjectDirs())
+            foreach(string path in Directory.GetFiles(dir,"*"+TrashSuffix)) {
+                if(Path.GetExtension(path)!=TrashSuffix || (File.GetAttributes(path)&FileAttributes.ReparsePoint)!=0) continue;
+                string stem=Path.GetFileNameWithoutExtension(path), id=Path.GetFileNameWithoutExtension(stem);
+                if(id.Length==0 || stem.Length<=id.Length+1 || SafeId(id)!=id) continue;
+                string[] parts=stem.Substring(id.Length+1).Split('-');
+                long ms, days=30;
+                if(parts.Length>2 || !Int64.TryParse(parts[0],out ms) || ms<=0 || parts[0]!=ms.ToString()) continue;
+                if(parts.Length==2 && (!Int64.TryParse(parts[1],out days) || days<1 || days>36500 || parts[1]!=days.ToString())) continue;
+                yield return new TrashEntry { Id=id, Path=path, DeletedAt=ms, Days=days };
+            }
+        }
+        private static TrashEntry FindTrash(string id)
+        {
+            foreach(var entry in TrashFiles()) if(String.Equals(entry.Id,id,StringComparison.OrdinalIgnoreCase)) return entry;
+            return null;
+        }
+        private static bool MatchesProject(string path,string id)
+        {
+            if(!File.Exists(path) || (File.GetAttributes(path)&FileAttributes.ReparsePoint)!=0) return false;
+            var raw=Parse(File.ReadAllText(path,Encoding.UTF8));
+            return Str(raw,"id")==id || (String.IsNullOrEmpty(Str(raw,"id")) && raw.ContainsKey("nodes") && raw["nodes"] is object[]);
+        }
+        private static void RememberTrash()
+        {
+            if(!File.Exists(HistoryFile)) using(new FileStream(HistoryFile,FileMode.CreateNew,FileAccess.Write)) { }
+        }
+        private static long TrashProject(string id,long days)
+        {
+            string path=ProjectPath(id);
+            var existing=FindTrash(id);
+            if(existing!=null) return existing.DeletedAt;
+            if(!Plain(ProjectsDir) || !MatchesProject(path,id)) throw new IOException("找不到匹配的项目文件");
+            long ms=NowMs();
+            if(days<1 || days>36500) days=30;
+            string target=Path.Combine(Path.GetDirectoryName(path),id+"."+ms+(days==30?"":"-"+days)+TrashSuffix);
+            File.Move(path,target);
+            try { RememberTrash(); } catch { File.Move(target,path); throw; }
+            return ms;
+        }
+        private static void RestoreProject(string id)
+        {
+            if(File.Exists(ProjectPath(id))) throw new IOException("已存在同 ID 项目，无法覆盖");
+            var entry=FindTrash(id);
+            if(entry==null || !MatchesProject(entry.Path,id)) throw new IOException("找不到匹配的回收站项目");
+            if(entry.DeletedAt<=NowMs()-entry.Days*86400000) throw new IOException("已超过保留期限");
+            RememberTrash();
+            File.Move(entry.Path,Path.Combine(Path.GetDirectoryName(entry.Path),id+".json"));
+        }
+        private static int PurgeProjects()
+        {
+            long now=NowMs();
+            int count=0;
+            foreach(var entry in TrashFiles()) {
+                if(entry.DeletedAt>now-entry.Days*86400000) continue;
+                try { if(!MatchesProject(entry.Path,entry.Id)) continue; }
+                catch(ArgumentException) { continue; }
+                catch(InvalidOperationException) { continue; }
+                RememberTrash();
+                File.Delete(entry.Path);
+                count++;
+            }
+            return count;
         }
 
         private static Dictionary<string, object> SaveExport(string name, string text, string base64, string projectFolder)

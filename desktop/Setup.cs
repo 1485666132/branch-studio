@@ -19,8 +19,8 @@ using Microsoft.Win32;
 [assembly: AssemblyCompany("XDL")]
 [assembly: AssemblyCopyright("Copyright © XDL 2026")]
 [assembly: AssemblyDescription("剧情分支编辑器安装程序")]
-[assembly: AssemblyVersion("1.2.55.0")]
-[assembly: AssemblyFileVersion("1.2.55.0")]
+[assembly: AssemblyVersion("1.2.56.0")]
+[assembly: AssemblyFileVersion("1.2.56.0")]
 
 namespace BranchStudio.Setup
 {
@@ -29,7 +29,7 @@ namespace BranchStudio.Setup
         internal const string AppName = "Branch Studio";
         internal const string AppCn = "剧情分支编辑器";
         internal const string AppTitle = AppCn + " · " + AppName;
-        internal const string Version = "1.2.55";
+        internal const string Version = "1.2.56";
         internal const string RegKey = @"Software\Branch Studio";
         internal const string UninstKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\BranchStudio";
 
@@ -67,10 +67,11 @@ namespace BranchStudio.Setup
                     using (Process owner = Process.GetProcessById(int.Parse(args[1])))
                     {
                         string target = owner.MainModule.FileName;
-                        if (!string.Equals(Path.GetFileName(target), ExeName, StringComparison.OrdinalIgnoreCase)
-                            || FileVersionInfo.GetVersionInfo(target).ProductName != AppName
-                            || AssemblyName.GetAssemblyName(target).Version >= new System.Version(Version + ".0"))
-                            throw new InvalidOperationException("更新目标无效");
+                    if (!string.Equals(Path.GetFileName(target), ExeName, StringComparison.OrdinalIgnoreCase)
+                        || FileVersionInfo.GetVersionInfo(target).ProductName != AppName)
+                        throw new InvalidOperationException("更新目标无效");
+                    if (AssemblyName.GetAssemblyName(target).Version >= new System.Version(Version + ".0"))
+                        throw new InvalidOperationException("磁盘上已安装相同或更高版本，请保存项目并重新打开编辑器。");
                         var oldCert = System.Security.Cryptography.X509Certificates.X509Certificate.CreateFromSignedFile(target);
                         var newCert = System.Security.Cryptography.X509Certificates.X509Certificate.CreateFromSignedFile(Application.ExecutablePath);
                         if (oldCert.GetPublicKeyString() != newCert.GetPublicKeyString()) throw new InvalidDataException("发布者不匹配");
@@ -631,12 +632,40 @@ namespace BranchStudio.Setup
             string dir = opt.InstallDir;
             Directory.CreateDirectory(dir);
             bool upgrade=IsUpgrade(dir,Program.WebEdition);
-            if (!Program.WebEdition) {
+            if (Program.WebEdition) {
+                InstallFiles(opt, report, upgrade);
+            } else {
                 Step(opt, "正在确认项目保存并等待编辑器退出…", 12, report);
                 CloseRunningInstance(dir);
-                if (!WaitWritable(Path.Combine(dir, Program.ExeName), 5000))
-                    throw new SetupPaused("程序仍被占用或没有写入权限。请确认编辑器已退出，再重试。");
+                // 手动覆盖安装才需要独占。应用内 --update 的旧进程正在等待安装器返回。
+                // 另一目录的副本也共用这把锁；不能替用户关掉它，也不能让旧版在复制期间重新启动。
+                bool created;
+                using (var gate = new System.Threading.Mutex(true, "BranchStudio-SingleInstance-9f3a", out created)) {
+                    if (!created) throw new SetupPaused("仍有编辑器在运行，可能来自其他安装目录。请保存项目并关闭该窗口，再点重试。程序文件未覆盖。");
+                    try {
+                        if (!WaitWritable(Path.Combine(dir, Program.ExeName), 5000))
+                            throw new SetupPaused("程序仍被占用或没有写入权限。请确认编辑器已退出，再重试。");
+                        InstallFiles(opt, report, upgrade);
+                    } finally { gate.ReleaseMutex(); }
+                }
             }
+            if (opt.LaunchAfter) LaunchInstalled(opt.InstallDir);
+            Step(opt, "安装完成", 100, report);
+        }
+
+        internal static void LaunchInstalled(string dir)
+        {
+            string target = Path.Combine(dir, Program.WebEdition ? "index.html" : Program.ExeName);
+            try {
+                using (var launched = Process.Start(new ProcessStartInfo(target) { WorkingDirectory = dir, UseShellExecute = true })) {
+                    if (!Program.WebEdition && launched == null) Warn("安装已完成，请手动打开编辑器。");
+                }
+            } catch (Exception ex) { Warn("请手动打开程序：" + ex.Message); }
+        }
+
+        private static void InstallFiles(Options opt, Action<string, int> report, bool upgrade)
+        {
+            string dir = opt.InstallDir;
 
             if (Program.WebEdition)
             {
@@ -763,12 +792,6 @@ namespace BranchStudio.Setup
 
             Step(opt, "收尾…", 96, report);
             if(upgrade && !Program.WebEdition) WriteFileSafe(Path.Combine(dir,"branch-upgrade.txt"),Encoding.UTF8.GetBytes(Program.Version));
-            if (opt.LaunchAfter)
-            {
-                try { Process.Start(new ProcessStartInfo(target) { WorkingDirectory = dir, UseShellExecute = true }); }
-                catch (Exception ex) { Warn("请手动打开程序：" + ex.Message); }
-            }
-            Step(opt, "安装完成", 100, report);
         }
 
         private static void WriteWebReadme(string dir)

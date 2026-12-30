@@ -23,8 +23,8 @@ using Microsoft.Web.WebView2.WinForms;
 [assembly: AssemblyTitle("剧情分支编辑器 · Branch Studio")]
 [assembly: AssemblyProduct("Branch Studio")]
 [assembly: AssemblyCompany("XDL")]
-[assembly: AssemblyVersion("1.2.55.0")]
-[assembly: AssemblyFileVersion("1.2.55.0")]
+[assembly: AssemblyVersion("1.2.56.0")]
+[assembly: AssemblyFileVersion("1.2.56.0")]
 
 namespace BranchStudio
 {
@@ -908,6 +908,29 @@ namespace BranchStudio
                 m.Result = (IntPtr)setupState;
             } else if (setupToken == token && m.WParam == (IntPtr)3 && setupState != 3) EndSetupRequest();
         }
+        private void FinishUpdate(string originalPath, string tag, int exitCode)
+        {
+            if (exitCode != 0)
+                throw new IOException("安装程序返回错误（退出码 " + exitCode + "）。请保存项目并重新打开编辑器，确认版本后再重试。");
+
+            // Windows 的 FileVersionInfo 可能仍返回本进程映射的旧 EXE 的版本。
+            // 从磁盘读取替换后的程序集，并保持只读锁直到新进程接手。
+            using (File.Open(originalPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                var installed = AssemblyName.GetAssemblyName(originalPath);
+                if (installed.Name != "BranchStudio" || installed.Version != new Version(tag.TrimStart('v') + ".0"))
+                    throw new InvalidDataException("磁盘上的程序与目标版本 " + tag + " 不符，已取消自动重启。");
+
+                using (var next = Process.Start(new ProcessStartInfo(originalPath, "--after-update") { UseShellExecute = false }))
+                {
+                    if (next == null) throw new IOException("新版已安装，请保存项目后手动重启编辑器。");
+                }
+            }
+            // 新进程会等待单实例锁；只有启动成功才解除关闭保护，正常退出旧窗口。
+            updating = false;
+            Close();
+        }
+
         private async void OnWebMessage(object sender, CoreWebView2WebMessageReceivedEventArgs e)
         {
             string id = null;
@@ -950,11 +973,9 @@ namespace BranchStudio
                                     setup.WaitForExit(); return setup.ExitCode;
                                 }
                             });
-                            if (code != 0 || FileVersionInfo.GetVersionInfo(originalPath).FileVersion != tag.TrimStart('v') + ".0") throw new IOException("安装失败，请关闭其他占用程序后重试");
-                        }
-                        Process.Start(new ProcessStartInfo(originalPath, "--after-update") { UseShellExecute = false });
-                        updating = false;
-                        Close(); return;
+                    FinishUpdate(originalPath, tag, code);
+                }
+                return;
                     } finally { updating = false; if (file != null) DesktopUpdate.Cleanup(file); }
                 }
                 object data = DataStore.Handle(cmd, parameters);

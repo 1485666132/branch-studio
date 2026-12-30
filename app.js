@@ -1070,18 +1070,23 @@
     return PROJ.list;
   }
 
+  async function saveBeforeInstall() {
+    if (!S.initialized || !PROJ.id || Store.backend !== 'host' || activeDrag)
+      throw Error('请等待项目打开并完成当前操作，再重试安装');
+    document.activeElement?.blur();
+    commitNow();
+    clearTimeout(saveTimer); saveTimer = null;
+    const id = PROJ.id, before = snapshot();
+    await Store.write(id, S.doc);
+    await rememberProject();
+    if (id !== PROJ.id || before !== snapshot()) throw Error('项目内容已改变，请重试安装');
+  }
+
   async function saveForSetup(token) {
     let result = 'failed';
     try {
-      if (!S.initialized || !PROJ.id || Store.backend !== 'host' || updateBusy || activeDrag || $('.modal-backdrop'))
-        throw Error('请先完成当前操作或关闭弹窗，再重试安装');
-      document.activeElement?.blur();
-      commitNow();
-      clearTimeout(saveTimer); saveTimer = null;
-      const id = PROJ.id, before = snapshot();
-      await Store.write(id, S.doc);
-      await rememberProject();
-      if (id !== PROJ.id || before !== snapshot()) throw Error('项目内容已改变，请重试安装');
+      if (updateBusy || $('.modal-backdrop')) throw Error('请先完成当前操作或关闭弹窗，再重试安装');
+      await saveBeforeInstall();
       result = 'saved';
       if (el.statSave) el.statSave.textContent = '已保存 ' + timeNow();
     } catch (e) {
@@ -2323,8 +2328,8 @@
     return h;
   }
 
-  const APP_VERSION = '1.2.55';
-  const VERSION_NOTES = '节点色条随布局方向切换：横向在左侧，竖向在顶部。导出的 PNG 和 SVG 也保持一致。';
+  const APP_VERSION = '1.2.56';
+  const VERSION_NOTES = '修复独立版更新成功后误报失败、旧窗口未退出的问题。手动覆盖安装会先确认项目已保存、编辑器已退出。';
   const RELEASE_REPO = 'XDL1109/branch-studio';
   const RELEASE_URL = 'https://github.com/' + RELEASE_REPO + '/releases/';
   const pendingKey = 'bs.pendingUpdate';
@@ -2458,9 +2463,8 @@
     let phase = '保存项目';
     try {
       if (desktop) {
-        if (!PROJ.id) throw Error('未找到当前项目');
-        await Store.write(PROJ.id,S.doc);
-        await rememberProject();
+        if ($('.modal-backdrop') !== backdrop) throw Error('请先关闭其他弹窗，再重试安装');
+        await saveBeforeInstall();
       }
       rememberUpdate(item);
       phase = '下载或校验'; progress.textContent = '正在下载安装包并校验签名…';
@@ -2477,7 +2481,8 @@
       footer.prepend(link); link.click();
     } catch (error) {
       if (progress.dataset.install) phase = '安装';
-      progress.textContent = phase + '失败：' + error.message;
+      const prefix = phase + '失败';
+      progress.textContent = error.message.startsWith(prefix) ? error.message : prefix + '：' + error.message;
       footer.innerHTML = '<button class="btn" id="retry-update">重试</button>' + releaseLink(item.tag) + '<button class="btn" data-close>取消</button>';
       footer.querySelector('#retry-update').onclick = async () => {
         view.close(); await latestRelease();

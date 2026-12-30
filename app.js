@@ -12,6 +12,21 @@
   const PAN_BAND = 56;       // 画布边缘的触发范围，单位为屏幕 CSS 像素
   const PAN_SPEED = 320;     // 到达边界时每秒平移的最大像素数，不随缩放变化
   const STORE_KEY = 'branch-studio:autosave:v1';
+  function preference(key,allowed) {
+    try { const v=localStorage.getItem(key); if(allowed.includes(v)) return v; } catch {}
+    return allowed[0];
+  }
+  function rememberAppearance(key,value) {
+    try { localStorage.setItem(key,value); } catch { toast('本次选择已生效，无法保存到本机'); }
+  }
+  const systemLight=window.matchMedia('(prefers-color-scheme: light)');
+  let appearance=preference('bs.theme',['dark','light','system']);
+  let imagePaper=preference('bs.paper',['dark','white']);
+  function applyAppearance() {
+    document.documentElement.dataset.theme=appearance==='system'?(systemLight.matches?'light':'dark'):appearance;
+  }
+  systemLight.addEventListener('change',applyAppearance);
+  applyAppearance();
 
   const TYPES = {
     start:     { label: '起点', color: '#3ddc97', multi: false, hasIn: true },
@@ -81,8 +96,8 @@
   function nodeSearchText(n) {
     const parts = [n.title, n.speaker, n.text];
     const expressions = [];
-    if (n.type === 'condition') expressions.push(...conditionExpressions(n));
     for (const expression of n.conditions || []) expressions.push(expression);
+    if (n.type === 'condition') parts.push(...outPorts(n).map(p => p.label));
     for (const option of n.options || []) {
       parts.push(option.text, option.title, option.label, option.speaker, option.description);
       for (const key of Object.keys(option)) {
@@ -100,6 +115,8 @@
       parts.push(variable && variable.name, effectText(effect));
     }
     for (const key of Object.keys(n)) {
+      // 避免旧版出口文案和内部开关（如 fixed: false）命中布尔值搜索。
+      if (key === 'yes' || key === 'no' || key === 'fixed' || key === 'hasOut') continue;
       const value = n[key];
       if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') parts.push(value);
     }
@@ -168,6 +185,16 @@
     setTimeout(function () { input.focus(); }, 0);
   }
 
+  // 仅格式化界面文字；布尔值、表单值和连线端口 ID 保持原格式。
+  function valueText(value) {
+    return typeof value === 'boolean' ? (value ? 'True' : 'False') : String(value);
+  }
+
+  function booleanOptions(selected) {
+    return [true, false].map(value => '<option value="' + value + '"' +
+      (value === selected ? ' selected' : '') + '>' + valueText(value) + '</option>').join('');
+  }
+
   /* 一个节点的所有「输出端口」 */
   function outPorts(n) {
     if (!n) return [];
@@ -178,8 +205,8 @@
     }
     if (n.type === 'condition') {
       return [
-        { port: 'yes', label: '是' },
-        { port: 'no', label: '否' }
+        { port: 'yes', label: valueText(true) },
+        { port: 'no', label: valueText(false) }
       ];
     }
     return [];
@@ -1568,7 +1595,7 @@
       const effects=option?(option.effects||[]).map(effectText):[];
       const condition=option?(option.conditions||[]).map(expressionText):n.type==='condition'?conditionExpressions(n).map(expressionText):[];
       const adornments=effects.concat(condition);
-      const main=o.label || (n.type==='condition'?(o.port==='yes'?'是':'否'):'（未命名）');
+      const main=o.label || '（未命名）';
       if(option) {
         const widest=list=>Math.max(0,...list.map(s=>Math.ceil(width(s,9.5,600,0))+20));
         return Math.min(518,Math.max(72,58+widest(effects)+Math.max(width(main,12,400,0),widest(condition))));
@@ -2269,13 +2296,13 @@
     const ops=selected.type==='boolean' ? [['==','等于'],['!=','不等于']] : [['==','等于'],['!=','不等于'],['>','大于'],['>=','大于等于'],['<','小于'],['<=','小于等于']];
     return '<div class="expr-row"><select data-expr="varId">'+vars.map(v=>'<option value="'+esc(v.id)+'"'+(v.id===value.varId?' selected':'')+'>'+esc(v.name)+'</option>').join('')+'</select>'+ 
       '<select data-expr="op">'+ops.map(o=>'<option value="'+o[0]+'"'+(o[0]===value.op?' selected':'')+'>'+o[1]+'</option>').join('')+'</select>'+ 
-      (selected.type==='boolean' ? '<select data-expr="value"><option value="true"'+(value.value===true?' selected':'')+'>是</option><option value="false"'+(value.value===false?' selected':'')+'>否</option></select>' : '<input type="number" step="1" data-expr="value" value="'+Number(value.value||0)+'">')+'</div>';
+      (selected.type==='boolean' ? '<select data-expr="value">'+booleanOptions(value.value)+'</select>' : '<input type="number" step="1" data-expr="value" value="'+Number(value.value||0)+'">')+'</div>';
   }
 
   function expressionText(expr) {
     const v=(S.doc.variables||[]).find(x=>x.id===expr.varId);
     const op=({ '==':'=','!=':'≠','>':'>','>=':'≥','<':'<','<=':'≤' })[expr.op] || expr.op;
-    return (v?v.name:'?')+' '+op+' '+(typeof expr.value==='boolean'?(expr.value?'是':'否'):expr.value);
+    return (v?v.name:'?')+' '+op+' '+valueText(expr.value);
   }
 
   function conditionExpressions(n) {
@@ -2289,7 +2316,7 @@
 
   function effectText(f){
     const name=S.doc.variables.find(v=>v.id===f.varId)?.name||'?';
-    return name+' '+(f.op==='toggle'?'反转':f.op==='add'?(f.value>=0?'+':'')+f.value:'= '+(typeof f.value==='boolean'?(f.value?'是':'否'):f.value));
+    return name+' '+(f.op==='toggle'?'反转':f.op==='add'?(f.value>=0?'+':'')+f.value:'= '+valueText(f.value));
   }
   function effectStack(o){
     return o.effects?.length?'<span class="effect-stack">'+o.effects.map(f=>'<span class="opt-effect">'+esc(effectText(f))+'</span>').join('')+'</span>':'';
@@ -2299,7 +2326,7 @@
   }
   function effectEditor(holder, index) {
     const effects=(holder.type==='ending'?holder:holder.options[index]).effects||[];
-    return '<div class="effect-editor"><select data-effect-var="'+index+'">'+(S.doc.variables||[]).map(v=>'<option value="'+esc(v.id)+'">'+esc(v.name)+' · '+(v.type==='boolean'?'布尔':'整数')+'</option>').join('')+'</select><select data-effect-op="'+index+'"><option value="add">增加</option><option value="set">设为</option><option value="toggle">反转</option></select><span class="effect-value-wrap"><input type="number" step="1" data-effect-value="'+index+'" value="1"><select data-effect-bool-value="'+index+'"><option value="true">是</option><option value="false">否</option></select></span><button class="btn" data-act="add-effect" data-idx="'+index+'"'+(S.doc.variables.length?'':' disabled')+'>添加效果</button></div><div class="effect-list">'+effects.map((fx,j)=>{const v=(S.doc.variables||[]).find(x=>x.id===fx.varId);return '<div class="effect-chip">'+esc(effectText(fx))+' <button class="del" data-act="del-effect" data-idx="'+index+'" data-effect="'+j+'">✕</button></div>';}).join('')+'</div>';
+    return '<div class="effect-editor"><select data-effect-var="'+index+'">'+(S.doc.variables||[]).map(v=>'<option value="'+esc(v.id)+'">'+esc(v.name)+' · '+(v.type==='boolean'?'布尔':'整数')+'</option>').join('')+'</select><select data-effect-op="'+index+'"><option value="add">增加</option><option value="set">设为</option><option value="toggle">反转</option></select><span class="effect-value-wrap"><input type="number" step="1" data-effect-value="'+index+'" value="1"><select data-effect-bool-value="'+index+'">'+booleanOptions(true)+'</select></span><button class="btn" data-act="add-effect" data-idx="'+index+'"'+(S.doc.variables.length?'':' disabled')+'>添加效果</button></div><div class="effect-list">'+effects.map((fx,j)=>{const v=(S.doc.variables||[]).find(x=>x.id===fx.varId);return '<div class="effect-chip">'+esc(effectText(fx))+' <button class="del" data-act="del-effect" data-idx="'+index+'" data-effect="'+j+'">✕</button></div>';}).join('')+'</div>';
   }
 
   function conditionsPass(conditions, values) {
@@ -2310,7 +2337,7 @@
     let h='<div class="insp-section vars-section"><h3>全局变量</h3><div class="tip">每次预览从初始值开始；选项效果会在进入后续节点时生效。</div><div class="var-list">';
     (S.doc.variables||[]).forEach((v,i)=>{
       h+='<div class="var-row"><input data-var="name" data-vid="'+esc(v.id)+'" value="'+esc(v.name)+'" aria-label="变量名称"><select data-var="type" data-vid="'+esc(v.id)+'"><option value="integer"'+(v.type==='integer'?' selected':'')+'>整数</option><option value="boolean"'+(v.type==='boolean'?' selected':'')+'>布尔</option></select>'+
-      (v.type==='boolean' ? '<select data-var="initial" data-vid="'+esc(v.id)+'"><option value="true"'+(v.initial?' selected':'')+'>是</option><option value="false"'+(!v.initial?' selected':'')+'>否</option></select>' : '<input type="number" step="1" data-var="initial" data-vid="'+esc(v.id)+'" value="'+Number(v.initial||0)+'" aria-label="初始值">')+
+        (v.type==='boolean' ? '<select data-var="initial" data-vid="'+esc(v.id)+'">'+booleanOptions(v.initial)+'</select>' : '<input type="number" step="1" data-var="initial" data-vid="'+esc(v.id)+'" value="'+Number(v.initial||0)+'" aria-label="初始值">')+
       '<button class="del" data-act="delvar" data-vid="'+esc(v.id)+'" title="删除变量">✕</button></div>';
     });
     h+='</div><button class="btn wide" data-act="addvar">＋ 添加变量</button></div>'; return h;
@@ -2459,8 +2486,13 @@
     return h;
   }
 
-  const APP_VERSION = '1.2.58';
-  const VERSION_NOTES = '横向布局中，节点的输入点移到左侧中点，场景节点的输出点移到右侧中点。节点高度变化时，连线端点会跟随调整。竖向布局不变。';
+  const APP_VERSION = '1.2.59';
+  const VERSION_NOTES = [
+    '- 在「设置 → 外观」中可选择深色、浅色或跟随系统。浅色主题用不同底色区分六种节点，深色主题保留原有配色。',
+    '- 导出 PNG 或 SVG 时可单独选择深色网格或纯白背景。白底图会调整文字、节点和连线的颜色，方便打印。',
+    '- 界面外观和导出背景分别保存在本机。切换主题不会改变导出效果。',
+    '- 布尔值和条件出口统一显示为 True / False，原有判断逻辑和连线不变。'
+  ].join('\n');
   const RELEASE_REPO = 'XDL1109/branch-studio';
   const RELEASE_URL = 'https://github.com/' + RELEASE_REPO + '/releases/';
   const pendingKey = 'bs.pendingUpdate';
@@ -2495,6 +2527,7 @@
       }
       button.onclick = () => current?.button === button ? close() : show();
       button.parentElement.addEventListener('keydown', e => {
+        if(e.target.matches('select')) { e.stopPropagation(); return; }
         if (e.key === ' ') { e.stopPropagation(); return; }
         if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
         e.preventDefault(); e.stopPropagation();
@@ -4075,7 +4108,7 @@
         textBlock('pv-speaker', n.speaker) + textBlock('pv-title', n.title) + text;
       if (card) h += '<div class="pv-card' + (text ? '' : ' compact') + '">' + card + '</div>';
 
-      if((S.doc.variables||[]).length) h+='<div class="pv-vars"><b>变量</b>'+(S.doc.variables||[]).map(v=>'<span>'+esc(v.name)+'：'+(v.type==='boolean'?(values[v.id]?'是':'否'):Number(values[v.id]||0))+'</span>').join('')+'</div>';
+      if((S.doc.variables||[]).length) h+='<div class="pv-vars"><b>变量</b>'+(S.doc.variables||[]).map(v=>'<span>'+esc(v.name)+'：'+(v.type==='boolean'?valueText(!!values[v.id]):Number(values[v.id]||0))+'</span>').join('')+'</div>';
 
 
       if (n.type === 'ending') {
@@ -4540,7 +4573,7 @@
       '<defs><linearGradient id="card" x1="0" x2="0" y1="0" y2="1"><stop stop-color="#1b2330"/><stop offset="1" stop-color="#161d27"/></linearGradient>',
       `<pattern id="grid" patternUnits="userSpaceOnUse" x="${-GRID/2}" y="${-GRID/2}" width="${GRID}" height="${GRID}" viewBox="${-GRID/2} ${-GRID/2} ${GRID} ${GRID}">`,
       '<rect x="-0.7" y="-0.7" width="1.4" height="1.4" fill="#fff" fill-opacity="0.055"/></pattern></defs>',
-      `<rect ${bg} fill="#0d1117"/><rect ${bg} fill="url(#grid)"/>`
+      scene.white ? `<rect ${bg} fill="#ffffff"/>` : `<rect ${bg} fill="#0d1117"/><rect ${bg} fill="url(#grid)"/>`
     ];
     for (const layer of scene.layers) {
       lines.push('<g>');
@@ -4576,11 +4609,11 @@
     const left = scene.x + tx / k, top = scene.y + ty / k;
     const right = left + width / k, bottom = top + height / k;
     ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.fillStyle = '#0d1117';
+    ctx.fillStyle = scene.white ? '#ffffff' : '#0d1117';
     ctx.fillRect(0, 0, width, height);
     ctx.setTransform(k, 0, 0, k, -scene.x * k - tx, -scene.y * k - ty);
     ctx.fillStyle = 'rgba(255,255,255,0.055)';
-    for (let y = Math.floor(top / GRID) * GRID; y < bottom + 1; y += GRID) {
+    if (!scene.white) for (let y = Math.floor(top / GRID) * GRID; y < bottom + 1; y += GRID) {
       for (let x = Math.floor(left / GRID) * GRID; x < right + 1; x += GRID) {
         ctx.fillRect(x - 0.7, y - 0.7, 1.4, 1.4);
       }
@@ -4716,7 +4749,7 @@
     cv.width = plan.w;
     cv.height = plan.h;
     try {
-      const ctx = cv.getContext('2d', { alpha: false });
+      const ctx = cv.getContext('2d', { alpha: false, willReadFrequently: true });
       if (!ctx) throw new Error('无法创建绘图画布');
       paintImage(ctx, scene, plan.k, 0, 0);
       const blob = await new Promise(resolve => cv.toBlob(resolve, 'image/png'));
@@ -4726,15 +4759,36 @@
     throw new Error('浏览器无法生成该尺寸的 PNG');
   }
 
+  // Capture computed badge styles in the original palette before applying the independent print palette.
+  function exportScene() {
+    const root=document.documentElement;
+    const previous=root.dataset.theme;
+    try { root.dataset.theme='dark'; return imageScene(); }
+    finally { root.dataset.theme=previous; }
+  }
+  function onPaper(scene,paper) {
+    if(paper!=='white') return scene;
+    const colors={card:'#f8fafc','#161d27':'#ffffff','#0f151d':'#ffffff','#27303c':'#c1ccda',
+      '#2e3a4b':'#9baec4','#8091ab':'#526885','#bb9aeb':'#7344ab','rgba(255,255,255,0.06)':'#dae2ec'};
+    const inks={'#eef3fa':'#14253c','#edbdd0':'#892342','#d3b5ff':'#663599','#8eacff':'#294e99'};
+    const typeInk={start:'#006447',scene:'#184f97',choice:'#804b00',condition:'#663599',ending:'#992349',note:'#475569'};
+    for(const [name,ink] of Object.entries(typeInk)) inks[TYPES[name].color]=ink;
+    return {...scene,white:true,layers:scene.layers.map(layer=>({...layer,items:layer.items.map(item=>({
+      ...item,fill:item.kind==='text'?(inks[item.fill]||'#30445e'):(colors[item.fill]||item.fill),
+      stroke:colors[item.stroke]||item.stroke
+    }))}))};
+  }
+
   function openImageExport() {
     if ($('#image-export')) return;
     let scene;
-    try { scene = imageScene(); }
+    try { scene = exportScene(); }
     catch (err) { toast('读取剧情图失败：' + err.message); return; }
     if (!scene) { toast('画布是空的，先加几个节点再导出'); return; }
     const ref = openModal({
       title: '导出整张剧情图 · ' + scene.count + ' 个节点',
       body: '<div id="image-export">' +
+        '<label class="palette-row">导出背景（SVG / PNG）<select id="image-paper"><option value="dark">深色网格</option><option value="white">纯白</option></select></label>' +
         '<section class="image-choice vector"><div><h4>SVG 矢量图 <span>推荐长图</span></h4>' +
         '<p>用浏览器打开，放大看文字和连线依然清晰。</p></div>' +
         '<button class="btn primary" id="save-svg">导出 SVG</button></section>' +
@@ -4751,6 +4805,9 @@
     box.setAttribute('role', 'dialog');
     box.setAttribute('aria-label', '导出整张剧情图');
     const svg = $('#save-svg', box), png = $('#save-png', box);
+    const paper=$('#image-paper',box);
+    paper.value=imagePaper;
+    paper.onchange=()=>{imagePaper=paper.value;rememberAppearance('bs.paper',imagePaper);};
     const scales = $('.image-scales', box), size = $('.image-size', box);
     const status = $('.image-status', box), dir = $('.image-dir', box);
     dir.textContent = dir.title = '保存到：' + Store.exportLabel();
@@ -4768,7 +4825,7 @@
       if (svg.disabled || (!vector && plan.error)) return;
       const format = vector ? 'SVG' : 'PNG';
       const name = scene.name + '.' + format.toLowerCase();
-      svg.disabled = png.disabled = scales.disabled = true;
+      paper.disabled = svg.disabled = png.disabled = scales.disabled = true;
       const progress = ratio => {
         if (!box.isConnected) throw new Error('已取消');
         status.textContent = `正在绘制 ${format}…` + (ratio ? ' ' + Math.floor(ratio * 100) + '%' : '');
@@ -4777,7 +4834,8 @@
         progress(0);
         await new Promise(resolve => setTimeout(resolve, 15));
         if (!box.isConnected) return;
-        const blob = vector ? svgImage(scene) : await pngImage(scene, plan, progress);
+        const output=onPaper(scene,paper.value);
+        const blob = vector ? svgImage(output) : await pngImage(output, plan, progress);
         if (!box.isConnected) return;
         ref.close();
         let saved;
@@ -4789,7 +4847,7 @@
       } catch (err) {
         if (!box.isConnected) { toast('保存失败：' + err.message); return; }
         status.textContent = '导出失败：' + err.message + (vector ? '' : '。可改用 SVG 或降低倍数。');
-        svg.disabled = scales.disabled = false;
+        paper.disabled = svg.disabled = scales.disabled = false;
         refresh();
       }
     }
@@ -5016,6 +5074,9 @@
   function bindEvents() {
     $('#empty-new').onclick=newDocument;
     $('#trash-settings').onclick=retentionDialog;
+    const theme=$('#theme-mode');
+    theme.value=appearance;
+    theme.onchange=()=>{appearance=theme.value;applyAppearance();rememberAppearance('bs.theme',appearance);};
     $('#empty-open').onclick=()=>openProjects();
     $('#panel-toggle').onclick=function(){
       el.inspector.hidden=!el.inspector.hidden;

@@ -31,7 +31,7 @@
         <button class="btn add" data-add="start"   title="添加起点节点"><span class="sq s-start">起</span>起点</button>
         <button class="btn add" data-add="scene"   title="添加场景 / 台词节点"><span class="sq s-scene">景</span>场景</button>
         <button class="btn add" data-add="choice"  title="添加选项节点（多分支出口）"><span class="sq s-choice">选</span>选项</button>
-        <button class="btn add" data-add="condition" title="添加条件节点（是 / 否）"><span class="sq s-cond">条</span>条件</button>
+        <button class="btn add" data-add="condition" title="添加条件节点（True / False）"><span class="sq s-cond">条</span>条件</button>
         <button class="btn add" data-add="ending"  title="添加结局节点"><span class="sq s-end">终</span>结局</button>
         <button class="btn add" data-add="note"    title="添加备注便签"><span class="sq s-note">注</span>备注</button>
         </div>
@@ -75,6 +75,7 @@
     <div class="group nav-drop">
       <button class="btn nav-toggle" id="btn-settings" aria-controls="settings-tools" aria-expanded="false">设置</button>
       <div class="nav-panel" id="settings-tools" hidden>
+        <label class="palette-row">外观<select id="theme-mode"><option value="dark">深色</option><option value="light">浅色</option><option value="system">跟随系统</option></select></label>
         <button class="btn" id="trash-settings">回收站保留时间</button>
         <button class="btn" id="btn-help" aria-haspopup="dialog">使用说明</button>
         <button class="btn" id="check-update">检查更新</button>

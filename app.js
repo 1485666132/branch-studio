@@ -2328,8 +2328,8 @@
     return h;
   }
 
-  const APP_VERSION = '1.2.56';
-  const VERSION_NOTES = '修复独立版更新成功后误报失败、旧窗口未退出的问题。手动覆盖安装会先确认项目已保存、编辑器已退出。';
+  const APP_VERSION = '1.2.57';
+  const VERSION_NOTES = '横向布局中，节点的输入点移到左侧中点，场景节点的输出点移到右侧中点。节点高度变化时，连线端点会跟随调整。竖向布局不变。';
   const RELEASE_REPO = 'XDL1109/branch-studio';
   const RELEASE_URL = 'https://github.com/' + RELEASE_REPO + '/releases/';
   const pendingKey = 'bs.pendingUpdate';

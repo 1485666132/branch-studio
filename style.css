@@ -367,9 +367,10 @@ input, textarea, select { user-select: text; font-family: inherit; }
   transition: transform .12s, background .12s, box-shadow .12s;
 }
 .port:hover { transform: scale(1.32); background: var(--p); box-shadow: 0 0 0 4px color-mix(in srgb, var(--p) 22%, transparent); }
-.port.in { left: -7px; top: 12px; cursor: default; width: 10px; height: 10px; border-width: 1.5px; }
+.port.in { left: -6px; top: calc(50% - 5px); cursor: default; width: 10px; height: 10px; border-width: 1.5px; }
 .port.in:hover { transform: none; background: #10161d; box-shadow: none; }
 .port.out { right: -7px; top: 12px; }
+.nodes:not(.vertical) .type-scene > .port.out { top: calc(50% - 6px); }
 .opt .port.out { right: -6px; top: 50%; margin-top: -6px; }
 
 .node.type-note .port { display: none; }

@@ -2323,8 +2323,8 @@
     return h;
   }
 
-  const APP_VERSION = '1.2.54';
-  const VERSION_NOTES = '更新检查、安装包下载和发行页已迁移至 XDL1109/branch-studio。';
+  const APP_VERSION = '1.2.55';
+  const VERSION_NOTES = '节点色条随布局方向切换：横向在左侧，竖向在顶部。导出的 PNG 和 SVG 也保持一致。';
   const RELEASE_REPO = 'XDL1109/branch-studio';
   const RELEASE_URL = 'https://github.com/' + RELEASE_REPO + '/releases/';
   const pendingKey = 'bs.pendingUpdate';
@@ -4306,7 +4306,9 @@
 
       layer(X - 8, Y - 2, w + 16, h + 4);
       rect(X + 0.5, Y + 0.5, w - 1, h - 1, 10, 'card', '#2e3a4b', n.type === 'note' ? [5, 4] : null);
-      rect(X - 1, Y + 14, 3, Math.max(8, h - 28), 1.5, hexAlpha(t.color, 0.85));
+      const accent = hexAlpha(t.color, 0.85);
+      if (S.doc.vertical) rect(X + 14, Y - 1, Math.max(8, w - 28), 3, 1.5, accent);
+      else rect(X - 1, Y + 14, 3, Math.max(8, h - 28), 1.5, accent);
 
       // 头部：图标 / 标题 / 类型角标
       const gEl = ne.querySelector('.glyph');

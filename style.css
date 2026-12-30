@@ -234,6 +234,9 @@ input, textarea, select { user-select: text; font-family: inherit; }
   content: ""; position: absolute; left: -1px; top: 14px; bottom: 14px; width: 3px;
   border-radius: 3px; background: var(--c); opacity: .85;
 }
+.nodes.vertical .node::before {
+  inset: -1px 14px auto; width: auto; height: 3px;
+}
 
 .node.type-start     { --c: var(--c-start); }
 .node.type-scene     { --c: var(--c-scene); }

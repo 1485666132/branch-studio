@@ -96,6 +96,10 @@
   function nodeSearchText(n) {
     const parts = [n.title, n.speaker, n.text];
     const expressions = [];
+    if (isSequence(n)) {
+      const plan = sequencePlan(n);
+      parts.push('连续选择', '连选 ' + plan.count + ' 轮', plan.variable?.name, '+1');
+    }
     for (const expression of n.conditions || []) expressions.push(expression);
     if (n.type === 'condition') parts.push(...outPorts(n).map(p => p.label));
     for (const option of n.options || []) {
@@ -104,6 +108,7 @@
         const value = option[key];
         if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') parts.push(value);
       }
+      if (isSequence(n)) continue; // 普通模式的规则仅保留，不参与连选。
       expressions.push(...(option.conditions || []));
       for (const effect of option.effects || []) {
         const variable = (S.doc.variables || []).find(v => v.id === effect.varId);
@@ -195,12 +200,53 @@
       (value === selected ? ' selected' : '') + '>' + valueText(value) + '</option>').join('');
   }
 
+  // 连选只保存每轮的加分项 ID，不存重复的选项列表、矩阵或预览进度。
+  const MAX_ROUNDS = 32;
+  function isSequence(n) {
+    return n?.type === 'choice' && n.sequence?.enabled === true;
+  }
+
+  function normalizeSequence(raw, options, variables) {
+    const available = new Set(options.map(o => o.id));
+    const answers = raw.answers.slice(0, MAX_ROUNDS).map(id => available.delete(id) ? id : '');
+    while (answers.length < 2) answers.push('');
+    return {
+      enabled: raw.enabled === true, expanded: raw.expanded === true,
+      varId: variables.some(v => v.id === raw.varId && v.type === 'integer') ? raw.varId : '',
+      answers
+    };
+  }
+
+  function sequencePlan(n) {
+    const {answers, varId} = n.sequence;
+    const variable = S.doc.variables.find(v => v.id === varId && v.type === 'integer');
+    const options = new Map(n.options.map(o => [o.id, o]));
+    const winners = answers.map(id => options.get(id));
+    const rounds = new Map();
+    const sizes = winners.map((winner, i) => {
+      const size = options.size - rounds.size;
+      if (winner) rounds.set(winner.id, i);
+      return size;
+    });
+    const missing = winners.findIndex(o => !o);
+    const problem = !variable ? '请选择整数计分变量' : options.size < answers.length ? '请再添加 ' + (answers.length - options.size) + ' 个选项' :
+      missing >= 0 ? '请设置第 ' + (missing + 1) + ' 轮的加分选项' : '';
+    // 不论玩家选了哪一项，下一轮隐藏的都是上一轮的加分项。
+    const visible = (o, i) => !rounds.has(o.id) || rounds.get(o.id) >= i;
+    return { count: answers.length, variable, winners, sizes, visible, problem };
+  }
+
+  function sequenceExit(n) {
+    return '选完 ' + n.sequence.answers.length + ' 轮';
+  }
+
   /* 一个节点的所有「输出端口」 */
   function outPorts(n) {
     if (!n) return [];
     if (n.type === 'start' || n.type === 'scene') return [{ port: 'out', label: '' }];
     if (n.type === 'ending' && n.hasOut) return [{ port: 'out', label: '继续' }];
     if (n.type === 'choice') {
+      if (isSequence(n)) return [{ port: 'out', label: sequenceExit(n) }];
       return (n.options || []).map((o) => ({ port: o.id, label: o.text }));
     }
     if (n.type === 'condition') {
@@ -343,6 +389,50 @@
     return {varId:v.id,op:raw.op,value:v.type==='boolean' ? raw.value===true : (Number.isFinite(Number(raw.value)) ? Math.trunc(Number(raw.value)) : 0)};
   }
 
+  // 条件节点保留一维条件数组；join:'or' 表示当前条件开启一个新的 OR 组，
+  // 未标记的相邻条件默认为 AND。这样可以自然表达 (A && B) || C，且旧项目
+  // 只有条件数组时仍然保持原来的“全部满足”语义。
+  function normalizeConditionList(raw, variables) {
+    const out = [];
+    let pendingOr = false;
+    (Array.isArray(raw) ? raw : []).forEach(item => {
+      const startsOr = out.length > 0 && item && item.join === 'or';
+      const expr = normalizeExpression(item, variables);
+      if (!expr) {
+        if (startsOr) pendingOr = true;
+        return;
+      }
+      if (out.length && (startsOr || pendingOr)) expr.join = 'or';
+      out.push(expr);
+      pendingOr = false;
+    });
+    return out;
+  }
+
+  // 选项条件始终是同一组 AND；边界处剥离异常的 join 标记。
+  function normalizeOptionConditions(raw, variables) {
+    return (Array.isArray(raw) ? raw : []).map(x => normalizeExpression(x, variables)).filter(Boolean);
+  }
+
+  function filterConditionList(raw, keep) {
+    const out = [];
+    let pendingOr = false;
+    (Array.isArray(raw) ? raw : []).forEach((expr, index) => {
+      if (!expr) return;
+      const startsOr = index > 0 && expr.join === 'or';
+      if (!keep(expr, index)) {
+        if (startsOr) pendingOr = true;
+        return;
+      }
+      const next = {...expr};
+      if (out.length && (startsOr || pendingOr)) next.join = 'or';
+      else delete next.join;
+      out.push(next);
+      pendingOr = false;
+    });
+    return out;
+  }
+
   function normalizeEffects(raw, variables) {
     return (Array.isArray(raw) ? raw : []).filter(x=>x && typeof x==='object').map(x=>{
       const v=variables.find(y=>y.id===x.varId); if(!v) return null;
@@ -398,7 +488,7 @@
       if (type === 'ending') n.effects = normalizeEffects(n0.effects, doc.variables);
       if (type === 'condition') {
         const source = Array.isArray(n0.conditions) ? n0.conditions : (n0.condition ? [n0.condition] : []);
-        n.conditions = source.map(x => normalizeExpression(x, doc.variables)).filter(Boolean);
+        n.conditions = normalizeConditionList(source, doc.variables);
       }
       if (type === 'choice') {
         const opts = Array.isArray(n0.options) ? n0.options : [];
@@ -406,16 +496,20 @@
           id: typeof o.id === 'string' && o.id ? o.id : uid('o'),
           text: typeof o.text === 'string' ? o.text : '',
           effects: normalizeEffects(o.effects, doc.variables),
-          conditions: (Array.isArray(o.conditions) ? o.conditions : []).map(x=>normalizeExpression(x,doc.variables)).filter(Boolean)
+          conditions: normalizeOptionConditions(o.conditions, doc.variables)
         }));
         if (n.options.length < 1) {
           n.options = [{ id: uid('o'), text: '选项 A', effects:[], conditions:[] }, { id: uid('o'), text: '选项 B', effects:[], conditions:[] }];
+        }
+        if (Array.isArray(n0.sequence?.answers)) {
+          n.sequence = normalizeSequence(n0.sequence, n.options, doc.variables);
         }
       }
       doc.nodes.push(n);
     });
     if (!doc.nodes.length) doc.nodes.push(makeNode('start', 120, 240, { title: '序章' }));
 
+    const sequenceOutputs = new Set();
     const byId = {};
     doc.nodes.forEach((n) => { byId[n.id] = n; });
     (Array.isArray(raw.edges) ? raw.edges : []).forEach((e0) => {
@@ -426,6 +520,10 @@
       if (!outPorts(from).some((p) => p.port === e0.fromPort)) return;
       if (!hasInPort(to)) return;
       if (from.id === to.id) return;
+      if (isSequence(from)) {
+        if (sequenceOutputs.has(from.id)) return;
+        sequenceOutputs.add(from.id);
+      }
       doc.edges.push({
         id: typeof e0.id === 'string' && e0.id ? e0.id : uid('e'),
         from: from.id,
@@ -1492,19 +1590,75 @@
 
   /* ============================ 渲染 · 节点 ============================ */
 
+  const ROUND_COLUMN = 68;
+
+  function sequenceHTML(n) {
+    const plan = sequencePlan(n), expanded = n.sequence.expanded;
+    // 所有文字都用独立的 span，图片导出沿用相同的换行和单元格位置。
+    const ink = (value, cls = '') => `<span class="seq-ink ${cls}">${esc(value)}</span>`;
+    const points = ink('+1', 'seq-badge seq-points');
+    const roundName = i => '第 ' + (i + 1) + ' 轮';
+    const name = o => o.text.trim() || '（未命名）';
+    let table, legend;
+    if (!expanded) {
+      const rows = plan.winners.map((o, i) =>
+        `<tr><th scope="row">${ink(roundName(i))}</th>` +
+        `<td>${o ? ink(name(o)) : ink('待设置', 'seq-warn')}</td><td>${o ? points : ''}</td></tr>`
+      ).join('');
+      table = `<table class="seq-summary" aria-label="加分顺序">
+        <colgroup><col style="width:60px"><col><col style="width:40px"></colgroup>
+        <thead><tr><th>${ink('轮次')}</th><th colspan="2">${ink('加分选项', 'seq-green')}</th></tr></thead>
+        <tbody>${rows}</tbody></table>`;
+      legend = ink('共 ' + plan.count + ' 轮，最多 +' + plan.count);
+    } else {
+      const heads = plan.sizes.map((size, i) =>
+        `<th scope="col" data-round="${i}">${i ? ink('→', 'seq-arrow') : ''}${ink(roundName(i))}` +
+        `${ink(size + ' 选 1', 'seq-hint')}</th>`).join('');
+      const rows = n.options.map((o, k) => {
+        const cells = plan.winners.map((winner, i) => {
+          const cell = winner === o ? points : plan.visible(o, i) ? ink('可选') : ink('—', 'seq-absent');
+          return `<td data-round="${i}">${cell}</td>`;
+        }).join('');
+        return `<tr><th scope="row"><div class="seq-option">${ink(k + 1, 'seq-index')}${ink(name(o))}</div></th>${cells}</tr>`;
+      }).join('');
+      table = `<table class="seq-matrix" aria-label="各轮选项与计分">
+        <colgroup><col><col span="${plan.count}" style="width:${ROUND_COLUMN}px"></colgroup>
+        <thead><tr><th>${ink('选项')}${ink('每轮选 1 项', 'seq-hint')}</th>${heads}</tr></thead>
+        <tbody>${rows}</tbody></table>`;
+      legend = ink('可选：不加分') + ink('—  本轮不显示');
+    }
+    const variable = plan.variable ? ink(plan.variable.name || '未命名', 'seq-badge seq-green') : ink('未设置', 'seq-warn');
+    return `<div class="seq-body">${table}<div class="seq-foot"><div>${ink('计分变量')}${variable}</div>${legend}</div></div>`;
+  }
+
+  function highlightRound(table, index) {
+    if (table.dataset.highlight === index) return;
+    for (const item of table.querySelectorAll('.seq-focus')) item.classList.remove('seq-focus');
+    if (index == null) {
+      delete table.dataset.highlight;
+      return;
+    }
+    table.dataset.highlight = index;
+    for (const row of table.rows) row.cells[Number(index) + 1].classList.add('seq-focus');
+  }
+
   function nodeHTML(n) {
     const t = TYPES[n.type] || TYPES.scene;
     const cls = ['node', 'type-' + n.type];
+    const sequence = isSequence(n);
+    if (sequence) cls.push('is-sequence');
     if (S.sel.has(n.id)) cls.push('is-sel');
     if (n.fixed) cls.push('is-fixed');
     if (S.hoverTarget === n.id) cls.push('hover-target');
 
     const shownTitle = String(n.title || '').trim();
+    const toggleLabel = sequence && n.sequence.expanded ? '收起轮次矩阵' : '展开轮次矩阵';
     const head = '<div class="node-head">' +
       '<span class="glyph">' + esc(t.label.charAt(0)) + '</span>' +
       (shownTitle ? '<span class="node-title">' + esc(shownTitle) + '</span>' : '') +
       (n.fixed ? '<span class="fixed-mark" title="已固定，自动整理不会移动此节点">◆</span>' : '') +
-      '<span class="node-tag">' + esc(t.label) + '</span>' +
+      '<span class="node-tag">' + (sequence ? '连选 ' + n.sequence.answers.length + ' 轮' : esc(t.label)) + '</span>' +
+      (sequence ? `<button class="seq-toggle" aria-expanded="${n.sequence.expanded}" aria-label="${toggleLabel}" title="${toggleLabel}"></button>` : '') +
       '</div>';
 
     const inPort = hasInPort(n) ? '<span class="port in" data-port="in"></span>' : '';
@@ -1520,9 +1674,12 @@
       outPort = '<span class="port out" data-port="out" title="从这里拖出连线"></span>';
     } else if (n.type === 'ending' && n.hasOut) {
       outPort = '<span class="port out" data-port="out" title="从这里拖出连线（继续）"></span>';
-      } else if (t.multi) {
+    } else if (sequence) {
+      extra = sequenceHTML(n);
+      outPort = '<span class="port out" data-port="out" title="' + sequenceExit(n) + '后继续，拖动连接后续节点"></span>';
+    } else if (t.multi) {
         const ports = outPorts(n);
-        extra = (n.type==='condition'&&conditionExpressions(n).length?'<div class="node-conditions">'+conditionExpressions(n).map(x=>'<span class="choice-predicate">'+esc(expressionText(x))+'</span>').join('')+'</div>':'')+'<ul class="opts">' + ports.map((p, i) => {
+        extra = (n.type==='condition'&&conditionExpressions(n).length?'<div class="node-conditions">'+conditionBadgesHTML(conditionExpressions(n))+'</div>':'')+'<ul class="opts">' + ports.map((p, i) => {
           const linked = !!edgeFromPort(n.id, p.port);
           const option=n.type==='choice'?(n.options||[]).find(o=>o.id===p.port):null;
 
@@ -1582,7 +1739,8 @@
     // 这里测量的是最终会显示的文字：空标题不出现在卡片上，也不为它预留宽度。
     const rawTitle = String(n.title || '').trim();
     const titleW = rawTitle ? Math.min(300, Math.ceil(width(rawTitle, 12.5, 600, 0)) + 2) : 0;
-    const tagW = Math.ceil(width(t.label, 9.5, 400, 0)) + 14;
+    const sequence = isSequence(n);
+    const tagW = sequence ? 94 : Math.ceil(width(t.label, 9.5, 400, 0)) + 14;
     // 外框 2px；标题栏左右内边距 26px（固定节点为 22px）；图标之间间隔 7px。
     const headItems = [17];
     if (titleW) headItems.push(titleW);
@@ -1590,10 +1748,10 @@
     headItems.push(tagW);
     const head = 2 + (n.fixed ? 22 : 26) + headItems.reduce((a, b) => a + b, 0) + 7 * (headItems.length - 1);
     // 520px 是单项上限，不能拿它限制所有并排选项的总宽。极长文本在各自的列内换行。
-    const optionNeeds = t.multi ? outPorts(n).map(o => {
+    const optionNeeds = t.multi && !sequence ? outPorts(n).map(o => {
       const option=n.type==='choice'?(n.options||[]).find(x=>x.id===o.port):null;
       const effects=option?(option.effects||[]).map(effectText):[];
-      const condition=option?(option.conditions||[]).map(expressionText):n.type==='condition'?conditionExpressions(n).map(expressionText):[];
+      const condition=option?conditionExpressions(option).map(expressionText):[];
       const adornments=effects.concat(condition);
       const main=o.label || '（未命名）';
       if(option) {
@@ -1613,6 +1771,23 @@
     const speaker = String(n.speaker || '').trim();
     const bodySpeaker = speaker ? Math.ceil(width(speaker, 10.5, 600, 0.3)) + 14 + 30 : 0;
     const base=Math.ceil(Math.max(options, Math.min(520, Math.max(84, head, bodyText, bodySpeaker))));
+    if (n.type === 'condition') {
+      // 条件独占整行，与 True/False 出口分开测量；取最长的一条，不受正文宽度限制。
+      let widest = 0;
+      for (const expr of conditionExpressions(n)) {
+        widest = Math.max(widest, width(expressionText(expr), 9.5, 600, 0));
+      }
+      // 节点外框 2px，条件区左右内边距 26px，标签内边距及边框 14px。
+      return Math.max(base, Math.ceil(widest) + 2 + 26 + 14);
+    }
+    if (sequence) {
+      const { expanded, answers } = n.sequence;
+      const labels = expanded ? n.options : sequencePlan(n).winners.filter(Boolean);
+      let longest = 0;
+      for (const o of labels) longest = Math.max(longest, Math.ceil(width(o.text, 12, 400, 0)));
+      const columns = expanded ? 62 + ROUND_COLUMN * answers.length : 138;
+      return Math.max(base, expanded ? 305 : 254, columns + Math.min(288, Math.max(100, longest)));
+    }
     if(n.type!=='ending'||!n.effects?.length)return base;
     const chip=Math.max(...n.effects.map(f=>Math.ceil(width(effectText(f),9.5,600,0))))+16;
     return S.doc.vertical?Math.max(base,chip+28):base+chip+14;
@@ -2200,6 +2375,10 @@
       links.forEach(l => { l.a = swapXY(l.a); l.b = swapXY(l.b); });
     }
     const routes = planEdgeRoutes(boxes, links);
+    for (const r of routes) {
+      const source = nodes.get(r.e.from);
+      if (!r.label && isSequence(source)) r.label = sequenceExit(source);
+    }
     if (S.doc.vertical || S.doc.elbow) for (const r of routes) {
       if (S.doc.vertical) {
         r.points = r.points.map(swapXY);
@@ -2309,9 +2488,48 @@
     return Array.isArray(n.conditions) ? n.conditions : [];
   }
 
+  function conditionGroups(conditions) {
+    const groups = [];
+    (Array.isArray(conditions) ? conditions : []).forEach((condition, index) => {
+      if (index === 0 || condition.join === 'or' || !groups.length) groups.push([]);
+      groups[groups.length - 1].push(condition);
+    });
+    return groups;
+  }
+
+  function conditionText(conditions) {
+    const groups=conditionGroups(conditions), hasOr=groups.length>1;
+    return groups.map(group => {
+      const text = group.map(expressionText).join(' ');
+      return hasOr && group.length > 1 ? '（' + text + '）' : text;
+    }).join(' 或者 ');
+  }
+
+  function conditionBadgesHTML(conditions) {
+    return (Array.isArray(conditions) ? conditions : []).map((condition, index) =>
+      (index && condition.join === 'or' ? '<span class="condition-join condition-or">或者</span>' : '')+
+      '<span class="choice-predicate">'+esc(expressionText(condition))+'</span>'
+    ).join('');
+  }
+
   function conditionEditor(holder, index) {
     const list=Array.isArray(holder.conditions)?holder.conditions:[];
     return '<div class="choice-condition-list">'+list.map((c,j)=>'<div class="choice-condition-row">'+expressionHTML(c).replace(/data-expr="([^"]+)"/g,'data-choice-cond="'+index+'" data-cond-expr="'+j+'" data-expr="$1"')+'<button class="del" data-act="del-choice-condition" data-idx="'+index+'" data-condition="'+j+'" title="删除条件">✕</button></div>').join('')+'</div><button class="btn" data-act="add-choice-condition" data-idx="'+index+'"'+(S.doc.variables.length?'':' disabled')+'>＋ 添加应满足条件</button>';
+  }
+
+  function conditionNodeEditor(n) {
+    const list=conditionExpressions(n);
+    let h='<div class="condition-list">';
+    list.forEach((condition, index) => {
+      const joinValue = condition.join === 'or' ? 'or' : 'and';
+      const join = index ? '<select class="condition-join-select" data-condition-join="'+index+'" aria-label="条件之间的关系" title="默认与上一条同组；需要新分组时选择“或者”"><option value="and"'+(joinValue==='and'?' selected':'')+'>并且</option><option value="or"'+(joinValue==='or'?' selected':'')+'>或者</option></select>' : '<span class="condition-and">满足</span>';
+      h+='<div class="condition-rule">'+join+expressionHTML(condition).replace(/data-expr="([^"]+)"/g,'data-cond-expr="'+index+'" data-expr="$1"')+'<button class="del" data-act="del-condition" data-idx="'+index+'" title="删除条件">✕</button></div>';
+    });
+    h+='</div>';
+    const addLabel='＋ 添加条件';
+    h+='<div class="condition-add-row"><button class="btn" data-act="add-condition"'+(S.doc.variables.length?'':' disabled')+'>'+addLabel+'</button><button class="btn" data-act="add-condition-group"'+(S.doc.variables.length&&list.length?'':' disabled')+'>＋ 添加或者分组</button></div>';
+    h+='<div class="tip condition-help">同一组内为“并且”，组与组之间为“或者”；节点上不显示默认的“并且”。'+(!S.doc.variables.length?' 请先在下方添加全局变量。':'')+'</div>';
+    return h;
   }
 
   function effectText(f){
@@ -2322,7 +2540,8 @@
     return o.effects?.length?'<span class="effect-stack">'+o.effects.map(f=>'<span class="opt-effect">'+esc(effectText(f))+'</span>').join('')+'</span>':'';
   }
   function choiceLabel(o,label){
-    return '<span class="choice-content"><span class="choice-copy"><span class="choice-title">'+esc(label)+'</span>'+conditionExpressions(o).map(c=>'<span class="choice-predicate">'+esc(expressionText(c))+'</span>').join('')+'</span>'+effectStack(o)+'</span>';
+    const conditions=conditionExpressions(o);
+    return '<span class="choice-content"><span class="choice-copy"><span class="choice-title">'+esc(label)+'</span>'+conditions.map(c=>'<span class="choice-predicate">'+esc(expressionText(c))+'</span>').join('')+'</span>'+effectStack(o)+'</span>';
   }
   function effectEditor(holder, index) {
     const effects=(holder.type==='ending'?holder:holder.options[index]).effects||[];
@@ -2330,7 +2549,12 @@
   }
 
   function conditionsPass(conditions, values) {
-    return conditions.every(c=>testExpression(c,values));
+    return (Array.isArray(conditions) ? conditions : []).every(c=>testExpression(c, values));
+  }
+
+  function conditionNodePass(conditions, values) {
+    const groups = conditionGroups(conditions);
+    return !groups.length || groups.some(group => group.every(c=>testExpression(c, values)));
   }
 
   function inspectorVariables() {
@@ -2343,6 +2567,38 @@
     h+='</div><button class="btn wide" data-act="addvar">＋ 添加变量</button></div>'; return h;
   }
 
+  function sequenceEditor(n) {
+    const plan = sequencePlan(n), seq = n.sequence;
+    const variables = S.doc.variables.filter(v => v.type === 'integer');
+    const scores = variables.map(v => `<option value="${esc(v.id)}"${v.id === seq.varId ? ' selected' : ''}>${esc(v.name || '未命名')}</option>`).join('');
+    const counts = Array.from({length: MAX_ROUNDS - 1}, (_, i) =>
+      `<option value="${i + 2}"${i + 2 === plan.count ? ' selected' : ''}>${i + 2} 轮</option>`).join('');
+    const rows = n.options.map((o, i) => {
+      const rounds = seq.answers.map((answer, k) => {
+        const state = answer === o.id ? ' selected' : answer ? ' disabled' : '';
+        return `<option value="${k + 1}"${state}>第 ${k + 1} 轮</option>`;
+      }).join('');
+      return `<div class="optrow"><span class="idx">${i + 1}</span>
+        <input type="text" data-opt="${i}" value="${esc(o.text)}" aria-label="选项 ${i + 1}" placeholder="选项文字">
+        <select data-seq-answer="${i}" aria-label="选项 ${i + 1} 的加分轮次"><option value="">不加分</option>${rounds}</select>
+        <button class="del" data-act="delopt" data-idx="${i}" title="删除该选项">✕</button></div>`;
+    }).join('');
+    const hasRules = n.options.some(o => o.conditions?.length || o.effects?.length);
+    return `<div class="insp-section seq-editor">
+      <h3>连续选择 · 共用一个出口</h3>
+      <div class="seq-settings">
+        ${field('轮数', `<select data-seq-count aria-label="轮数">${counts}</select>`)}
+        ${field('计分变量 · 整数', `<div class="seq-var"><select data-seq-var aria-label="计分变量"><option value="">请选择</option>${scores}</select><button class="mini" data-act="new-seq-var" title="新建整数计分变量">＋ 新建</button></div>`)}
+      </div>
+      <div class="seq-labels"><span>选项文字</span><span>加分轮次</span></div>
+      <div class="optlist">${rows}</div>
+      <button class="btn wide" data-act="addopt">＋ 添加一个选项</button>
+      ${plan.problem ? `<div class="seq-warn" role="status">${esc(plan.problem)}</div>` : ''}
+      <div class="tip">每轮选一项，选中本轮加分项得 +1。无论选对与否，下一轮都隐藏本轮加分项。要改派轮次，先把原项改为「不加分」。</div>
+      ${hasRules ? '<div class="tip">普通选择的条件和效果已保留，切回普通选择后生效。</div>' : ''}
+    </div>`;
+  }
+
   function inspectorNode(n) {
     const t = TYPES[n.type] || TYPES.scene;
     const head = '<div class="insp-head">' +
@@ -2352,10 +2608,14 @@
 
     let h = head;
     h += '<div class="insp-section">';
-    h += field('节点类型',
+    const typeField = field('节点类型',
       '<select data-prop="type">' + Object.keys(TYPES).map((k) =>
         '<option value="' + k + '"' + (k === n.type ? ' selected' : '') + '>' + TYPES[k].label + '</option>'
       ).join('') + '</select>');
+    if (n.type === 'choice') {
+      h += '<div class="row2">' + typeField + field('选择模式',
+        `<select data-choice-mode aria-label="选择模式"><option value="normal">普通选择</option><option value="sequence"${isSequence(n) ? ' selected' : ''}>连续选择</option></select>`) + '</div>';
+    } else h += typeField;
     h += field('标题 / 分镜名', inputHTML('title', n.title, '例如：天台 · 放学后'));
     h += '<label class="fixed-toggle"><input type="checkbox" data-prop="fixed"' + (n.fixed ? ' checked' : '') + '> <span>固定节点位置</span></label>';
     h += '<div class="tip fixed-tip">自动整理会保留这个位置并避开节点；手动拖动不会解除固定。</div>';
@@ -2392,7 +2652,9 @@
       h += '</div>';
     }
 
-    if (n.type === 'choice') {
+    if (isSequence(n)) {
+      h += sequenceEditor(n);
+    } else if (n.type === 'choice') {
       h += '<div class="insp-section"><h3>选项与出口</h3>';
       h += '<div class="optlist">';
       n.options.forEach((o, i) => {
@@ -2411,8 +2673,7 @@
 
     if (n.type === 'condition') {
       h += '<div class="insp-section"><h3>条件出口</h3>';
-      h += '<div class="condition-list">'+conditionExpressions(n).map((c,i)=>'<div class="condition-rule"><span class="condition-and">'+(i?'并且':'满足')+'</span>'+expressionHTML(c).replace(/data-expr="([^"]+)"/g,'data-cond-expr="'+i+'" data-expr="$1"')+'<button class="del" data-act="del-condition" data-idx="'+i+'" title="删除条件">✕</button></div>').join('')+'</div>';
-      h += '<button class="btn wide" data-act="add-condition"'+(S.doc.variables.length?'':' disabled')+'>＋ 添加条件</button>';
+      h += conditionNodeEditor(n);
       h += '</div>';
     }
 
@@ -2435,7 +2696,7 @@
     h += '<div class="insp-section">';
     h += '<div class="edge-box"><span>' + esc(titleOf(a)) + '</span><span class="arrow">→</span><span>' + esc(titleOf(b)) + '</span></div>';
     if (p && p.label) h += '<div style="font-size:11px;color:#57626f;margin:-4px 0 10px">出口：' + esc(p.label) + '</div>';
-    h += field('连线标签', '<input type="text" data-eprop="label" value="' + esc(e.label || '') + '" placeholder="可留空，例如：好感度 +3">');
+    h += field('连线标签', '<input type="text" data-eprop="label" value="' + esc(e.label || '') + '" placeholder="' + (isSequence(a) ? sequenceExit(a) : '可留空，例如：好感度 +3') + '">');
     h += '<div class="row-btns"><button class="btn" data-act="del-edge" style="background:rgba(255,95,122,.12);color:#ff8fa3">删除这条连线</button></div>';
     h += '</div>';
     return h;
@@ -2486,12 +2747,11 @@
     return h;
   }
 
-  const APP_VERSION = '1.2.59';
+  const APP_VERSION = '1.2.60';
   const VERSION_NOTES = [
-    '- 在「设置 → 外观」中可选择深色、浅色或跟随系统。浅色主题用不同底色区分六种节点，深色主题保留原有配色。',
-    '- 导出 PNG 或 SVG 时可单独选择深色网格或纯白背景。白底图会调整文字、节点和连线的颜色，方便打印。',
-    '- 界面外观和导出背景分别保存在本机。切换主题不会改变导出效果。',
-    '- 布尔值和条件出口统一显示为 True / False，原有判断逻辑和连线不变。'
+    '- 连续条件默认按「并且」组合；画布、预览和 PNG / SVG 导出隐藏默认连接词，让条件更紧凑。',
+    '- 右侧条件编辑器保留「并且」和「或者」选择；只有明确的「或者」分组会在条件节点中显示连接词。',
+    '- 修复右侧条件面板中默认连接项显示为空的问题，重新打开项目后仍会正确显示并保持原有判断逻辑。'
   ].join('\n');
   const RELEASE_REPO = 'XDL1109/branch-studio';
   const RELEASE_URL = 'https://github.com/' + RELEASE_REPO + '/releases/';
@@ -2929,6 +3189,8 @@
       return;
     }
 
+    if (e.target.closest('.seq-toggle')) return;
+
     if (hitEl) {
       e.preventDefault();
       selectEdge(hitEl.getAttribute('data-edge'));
@@ -3205,9 +3467,79 @@
     toast('已复制 ' + S.sel.size + ' 个节点');
   }
 
+  function changeChoiceMode(n, enabled) {
+    if (n?.type !== 'choice' || enabled === isSequence(n)) return;
+    const outgoing = S.doc.edges.filter(e => e.from === n.id);
+    const first = outgoing[0];
+    const conflict = outgoing.some(e => e.to !== first.to || e.label !== first.label);
+    function apply() {
+      if (nodeById(n.id) !== n) return;
+      commitNow();
+      if (!n.sequence) {
+        const integers = S.doc.variables.filter(v => v.type === 'integer');
+        n.sequence = { expanded:false, answers:['', '', ''], varId:integers.length === 1 ? integers[0].id : '' };
+      }
+      n.sequence.enabled = enabled;
+      // 同目标、同标签的线可以无损合流。不同目标不可擅自挑一条。
+      if (first) {
+        S.doc.edges = S.doc.edges.filter(e => e.from !== n.id);
+        if (enabled && !conflict) S.doc.edges.push({...first, fromPort:'out'});
+        if (!enabled) n.options.forEach((o, i) => {
+          S.doc.edges.push({...first, id:i ? uid('e') : first.id, fromPort:o.id});
+        });
+      }
+      render();
+      commitNow();
+    }
+    if (enabled && conflict) {
+      renderInspector();
+      showConfirm('现有出口的目标或标签不同，无法合并。切换后会断开此节点的 ' + outgoing.length + ' 条出线，保留选项与后续节点。需要重新连接共用出口。', '断开并切换', apply);
+    } else apply();
+  }
+
+  function changeSequenceSetting(n, t) {
+    if (!isSequence(n)) return;
+    const seq = n.sequence;
+    if (t.hasAttribute('data-seq-count')) {
+      const count = Number(t.value);
+      if (!Number.isInteger(count) || count < 2 || count > MAX_ROUNDS) return;
+      const resize = () => {
+        if (nodeById(n.id) !== n) return;
+        commitNow();
+        seq.answers = Array.from({length:count}, (_, i) => seq.answers[i] || '');
+        render(); commitNow();
+      };
+      if (seq.answers.slice(count).some(Boolean)) {
+        t.value = String(seq.answers.length);
+        showConfirm('减少到 ' + count + ' 轮会清除后续轮次的加分设置，选项文字保留。', '减少轮数', resize);
+      } else resize();
+      return;
+    }
+    if (t.hasAttribute('data-seq-var')) {
+      seq.varId = S.doc.variables.find(v => v.id === t.value && v.type === 'integer')?.id || '';
+    } else {
+      const option = n.options[Number(t.dataset.seqAnswer)];
+      const round = Number(t.value) - 1;
+      if (!option || !Number.isInteger(round) || round < -1 || round >= seq.answers.length) return;
+      if (round >= 0 && seq.answers[round] && seq.answers[round] !== option.id) { renderInspector(); return; }
+      clearSequenceAnswer(n, option.id);
+      if (round >= 0) seq.answers[round] = option.id;
+    }
+    render(); commitNow();
+  }
+
+  function clearSequenceAnswer(n, id) {
+    if (n.sequence) n.sequence.answers = n.sequence.answers.map(answer => answer === id ? '' : answer);
+  }
+
+  function clearSequenceVariable(id) {
+    for (const n of S.doc.nodes) if (n.sequence?.varId === id) n.sequence.varId = '';
+  }
+
   function changeType(n, type) {
     if (n.type === type) return;
-    const wasMulti = n.type === 'choice' || n.type === 'condition';
+    const wasMulti = (n.type === 'choice' && !isSequence(n)) || n.type === 'condition';
+    if (type !== 'choice') delete n.sequence;
     n.type = type;
     if (type === 'choice') {
       if (!n.options || !n.options.length) {
@@ -3247,7 +3579,8 @@
   function deleteOption(n, idx) {
     if (n.options.length <= 1) { toast('至少保留一个选项'); return; }
     const removed = n.options.splice(idx, 1)[0];
-    S.doc.edges = S.doc.edges.filter((e) => !(e.from === n.id && e.fromPort === removed.id));
+    clearSequenceAnswer(n, removed.id);
+    if (!isSequence(n)) S.doc.edges = S.doc.edges.filter((e) => !(e.from === n.id && e.fromPort === removed.id));
     render();
     commitNow();
   }
@@ -3321,6 +3654,7 @@
     });
     function portRank(n, port) {
       if (n.type === 'condition') return port === 'yes' ? 0 : port === 'no' ? 1 : 9;
+      if (isSequence(n)) return 0;
       if (n.type === 'choice') {
         const i = (n.options || []).findIndex((o) => o.id === port);
         return i < 0 ? 9 : i;
@@ -3750,7 +4084,14 @@
       const v=(S.doc.variables||[]).find(x=>x.id===d.vid); if(!v)return;
       if(d.var==='name') v.name=t.value;
       if(d.var==='initial') v.initial=v.type==='boolean'?t.value==='true':Math.trunc(Number(t.value)||0);
-      if(d.var==='name') el.inspector.querySelectorAll('.effect-editor [data-effect-var]').forEach(sel=>{const old=sel.value;sel.innerHTML=(S.doc.variables||[]).map(x=>'<option value="'+esc(x.id)+'">'+esc(x.name)+' · '+(x.type==='boolean'?'布尔':'整数')+'</option>').join('');sel.value=old;});
+      if (d.var === 'name') {
+        const opt = Array.from(el.inspector.querySelectorAll('[data-seq-var] option')).find(o => o.value === v.id);
+        if (opt) opt.textContent = v.name || '未命名';
+      }
+      if(d.var==='name') {
+        el.inspector.querySelectorAll('.effect-editor [data-effect-var]').forEach(sel=>{const old=sel.value;sel.innerHTML=(S.doc.variables||[]).map(x=>'<option value="'+esc(x.id)+'">'+esc(x.name)+' · '+(x.type==='boolean'?'布尔':'整数')+'</option>').join('');sel.value=old;});
+        el.inspector.querySelectorAll('[data-expr="varId"] option').forEach(opt=>{const variable=(S.doc.variables||[]).find(x=>x.id===opt.value);if(variable)opt.textContent=variable.name;});
+      }
       renderNodes();scheduleEdges();commitSoon(); return;
     }
 
@@ -3828,6 +4169,21 @@
   function onInspectorChange(e) {
     const t = e.target;
     if (!t || !t.dataset) return;
+    if (t.dataset.conditionJoin) {
+      const n=singleNode(), index=Number(t.dataset.conditionJoin);
+      if(!n||n.type!=='condition'||!conditionExpressions(n)[index]||index<1)return;
+      n.conditions=conditionExpressions(n);
+      if(t.value==='or') n.conditions[index].join='or'; else delete n.conditions[index].join;
+      render();commitNow();return;
+    }
+    if (t.hasAttribute('data-choice-mode')) {
+      changeChoiceMode(singleNode(), t.value === 'sequence');
+      return;
+    }
+    if (t.matches('[data-seq-count],[data-seq-var],[data-seq-answer]')) {
+      changeSequenceSetting(singleNode(), t);
+      return;
+    }
     if(t.dataset.spacing){
       const key=t.dataset.spacing;
       if(t.validity.rangeUnderflow){t.value=t.min;toast('层间距最少为 3 格，已调整为 3 格');}
@@ -3841,8 +4197,9 @@
       changeType(n, t.value);
     } else if(t.dataset.var==='type'){
       const v=(S.doc.variables||[]).find(x=>x.id===t.dataset.vid);if(!v)return;
+      clearSequenceVariable(v.id);
       v.type=t.value;v.initial=t.value==='boolean'?Boolean(v.initial):Math.trunc(Number(v.initial)||0);
-      S.doc.nodes.forEach(n=>{if(n.type==='condition')n.conditions=conditionExpressions(n).filter(c=>c.varId!==v.id);if(n.type==='ending')n.effects=(n.effects||[]).filter(f=>f.varId!==v.id);(n.options||[]).forEach(o=>{o.effects=(o.effects||[]).filter(f=>f.varId!==v.id);o.conditions=(o.conditions||[]).filter(c=>c.varId!==v.id);});});
+      S.doc.nodes.forEach(n=>{if(n.type==='condition')n.conditions=filterConditionList(conditionExpressions(n),c=>c.varId!==v.id);if(n.type==='ending')n.effects=(n.effects||[]).filter(f=>f.varId!==v.id);(n.options||[]).forEach(o=>{o.effects=(o.effects||[]).filter(f=>f.varId!==v.id);o.conditions=normalizeOptionConditions((o.conditions||[]).filter(c=>c.varId!==v.id),S.doc.variables);});});
       render();commitNow();
     } else if(t.dataset.effectOp!=null || t.dataset.effectVar!=null){
       const row=t.closest('.effect-editor'),varSelect=row.querySelector('[data-effect-var]'),v=S.doc.variables.find(x=>x.id===varSelect.value),op=row.querySelector('[data-effect-op]'),bool=v&&v.type==='boolean';
@@ -3866,18 +4223,42 @@
     const act = btn.getAttribute('data-act');
     const n = singleNode();
 
+    if (act === 'new-seq-var' && isSequence(n)) {
+      const base = (n.title.trim() || '连选') + '得分';
+      let name = base, i = 1;
+      while (S.doc.variables.some(v => v.name === name)) name = base + (++i);
+      const id = uid('v');
+      S.doc.variables.push({id, name, type:'integer', initial:0});
+      n.sequence.varId = id;
+      render(); commitNow();
+      const input = el.inspector.querySelector(`[data-var="name"][data-vid="${id}"]`);
+      input.focus(); input.select();
+      return;
+    }
     if(act==='addvar'){S.doc.variables=S.doc.variables||[];let i=1;while(S.doc.variables.some(v=>v.name==='新变量'+i))i++;S.doc.variables.push({id:uid('v'),name:'新变量'+i,type:'integer',initial:0});render();commitNow();return;}
     if(act==='delvar'){
       const id=btn.dataset.vid;S.doc.variables=(S.doc.variables||[]).filter(v=>v.id!==id);
-      S.doc.nodes.forEach(n=>[n,...(n.options||[])].forEach(o=>{for(const key of ['conditions','effects'])if(o[key])o[key]=o[key].filter(f=>f.varId!==id);}));
+      clearSequenceVariable(id);
+      S.doc.nodes.forEach(n=>{
+        if(n.type==='condition') n.conditions=filterConditionList(conditionExpressions(n),f=>f.varId!==id);
+        if(n.type==='ending') n.effects=(n.effects||[]).filter(f=>f.varId!==id);
+        (n.options||[]).forEach(o=>{
+          o.conditions=normalizeOptionConditions((o.conditions||[]).filter(f=>f && f.varId!==id), S.doc.variables);
+          o.effects=(o.effects||[]).filter(f=>f && f.varId!==id);
+        });
+      });
       render();commitNow();return;
     }
     if(act==='add-condition'){
       const n=singleNode();if(!n||n.type!=='condition'||!S.doc.variables.length)return;
       n.conditions=conditionExpressions(n);const v=S.doc.variables[0];n.conditions.push({varId:v.id,op:'==',value:v.type==='boolean'?true:0});render();commitNow();return;
     }
+    if(act==='add-condition-group'){
+      const n=singleNode();if(!n||n.type!=='condition'||!S.doc.variables.length||!conditionExpressions(n).length)return;
+      n.conditions=conditionExpressions(n);const v=S.doc.variables[0];n.conditions.push({varId:v.id,op:'==',value:v.type==='boolean'?true:0,join:'or'});render();commitNow();return;
+    }
     if(act==='del-condition'){
-      const n=singleNode();if(!n||n.type!=='condition')return;n.conditions=conditionExpressions(n);n.conditions.splice(+btn.dataset.idx,1);render();commitNow();return;
+      const n=singleNode();if(!n||n.type!=='condition')return;n.conditions=filterConditionList(conditionExpressions(n),(_,i)=>i!==+btn.dataset.idx);render();commitNow();return;
     }
     if(act==='add-choice-condition'||act==='del-choice-condition'){
       const n=singleNode(),o=n&&n.options&&n.options[+btn.dataset.idx];if(!o)return;o.conditions=Array.isArray(o.conditions)?o.conditions:[];
@@ -3970,17 +4351,24 @@
 
   function pasteNodes(world,graph=clipboard) {
     if (!graph?.nodes.length) return;
-    const {nodes,edges}=JSON.parse(JSON.stringify(graph));
+      const {nodes,edges}=JSON.parse(JSON.stringify(graph));
     const dx=world?Math.round(world.x-Math.min(...nodes.map(n=>n.x))):48;
     const dy=world?Math.round(world.y-Math.min(...nodes.map(n=>n.y))):48;
     const ids=new Map(), ports=new Map();
-    for(const n of nodes) {
+      for(const n of nodes) {
       const remap=new Map();
       ports.set(n.id,remap);
       ids.set(n.id,n.id=uid('n'));
       n.x+=dx; n.y+=dy;
       for(const o of n.options||[]) remap.set(o.id,o.id=uid('o'));
-      S.doc.nodes.push(n);
+        if (n.sequence) {
+        n.sequence.answers = n.sequence.answers.map(id => remap.get(id) || '');
+        n.sequence = normalizeSequence(n.sequence, n.options, S.doc.variables);
+        if (isSequence(n)) remap.set('out', 'out');
+        }
+        if (n.type === 'condition') n.conditions = normalizeConditionList(n.conditions, S.doc.variables);
+        (n.options || []).forEach(o => { o.conditions = normalizeOptionConditions(o.conditions, S.doc.variables); });
+        S.doc.nodes.push(n);
     }
     for(const e of edges) {
       const fromPort=ports.get(e.from).get(e.fromPort)??e.fromPort;
@@ -4089,12 +4477,13 @@
 
     const pv = ref.modal.querySelector('#pv');
     let cur = start;
+    let round = 0;
     let trail = [];
     let backStack = [];
     let values = Object.fromEntries((S.doc.variables||[]).map(v=>[v.id,v.initial]));
 
     function restart(carry=false){
-      cur=start; trail=[]; backStack=[];
+      cur=start; round=0; trail=[]; backStack=[];
       if(!carry)values=Object.fromEntries(S.doc.variables.map(v=>[v.id,v.initial]));
       if(cur.type==='ending')applyEffects(cur.effects,values);
       paint();
@@ -4118,17 +4507,32 @@
           (n.hasOut && !e ? '<span class="ph">后续出口还没有连接</span>' : '') +
           (S.doc.variables.length?'<button class="btn" data-pv="carry">继承变量开始下一周目</button>':'')+
           '<button class="btn' + (e ? '' : ' accent') + '" data-pv="restart">重新开始</button></div>';
+      } else if (isSequence(n)) {
+        const plan = sequencePlan(n);
+        const warning = plan.problem || (!outEdgeOf(n, 'out') ? '共用出口还没有连接' : '');
+        h += `<div class="pv-choices"><div class="pv-round"><b>第 ${round + 1} / ${plan.count} 轮</b><span>请选择一项</span></div>`;
+        if (warning) h += `<div class="seq-warn">${esc(warning)}</div>`;
+        for (const o of n.options) {
+          if (!plan.visible(o, round)) continue;
+          h += `<button class="pv-choice pv-seq-option${warning ? ' dead' : ''}" data-pv="round" data-option="${esc(o.id)}"${warning ? ' disabled' : ''}>` +
+            `<span class="pv-choice-label">${esc(o.text.trim() || '（未命名）')}</span></button>`;
+        }
+        h += '</div>';
       } else if (n.type === 'choice' || n.type === 'condition') {
         h += '<div class="pv-choices">';
         const conditions=n.type==='condition'?conditionExpressions(n):[];
-        const conditionValue=n.type==='condition'&&conditions.length?conditionsPass(conditions,values):null;
-        if(n.type==='condition'&&conditions.length){h+='<div class="pv-condition-result">'+conditions.map(expressionText).map(esc).join(' 并且 ')+' → <b>'+(conditionValue?'满足':'不满足')+'</b></div>';}
+        const isCondition=n.type==='condition';
+        const conditionValue=isCondition?conditionNodePass(conditions,values):null;
+        if(isCondition){
+          const summary=conditions.length?conditionText(conditions):'未设置条件';
+          h+='<div class="pv-condition-result">'+esc(summary)+' → <b>'+(conditions.length?(conditionValue?'满足':'不满足'):'请先设置')+'</b></div>';
+        }
         outPorts(n).forEach(function (p) {
           const e = outEdgeOf(n, p.port);
           const to = e ? nodeById(e.to) : null;
           const option=n.type==='choice'?(n.options||[]).find(o=>o.id===p.port):null;
           const allowed=n.type!=='choice'||!option||conditionsPass(option.conditions||[],values);
-          const picked=n.type==='condition'&&conditions.length ? (p.port===(conditionValue?'yes':'no')) : true;
+          const picked=isCondition ? (conditions.length && p.port===(conditionValue?'yes':'no')) : true;
           const canGo=!!e&&allowed&&picked;
           h += '<button class="pv-choice' + (canGo ? '' : ' dead') + '" data-pv="go" data-port="' + esc(p.port) + '"' + (canGo ? '' : ' disabled') + '>' +
             '<span class="pv-choice-label">'+(option?choiceLabel(option,p.label||'继续'):esc(p.label||'继续'))+'</span>'+
@@ -4149,11 +4553,12 @@
       ref.modal.querySelector('#pv-back').disabled = backStack.length === 0;
     }
 
-    function go(id,effects) {
+    function go(id, effects, nextRound = 0) {
       const to = nodeById(id);
       if (!to) return;
-      backStack.push({ id: cur.id, trail: trail.slice(), values: Object.assign({},values) });
-      trail.push(titleOf(cur));
+      backStack.push({ id: cur.id, round, trail: trail.slice(), values: {...values} });
+      if (!nextRound) trail.push(titleOf(cur));
+      round = nextRound;
       applyEffects(effects,values); cur = to;
       if(cur.type==='ending')applyEffects(cur.effects,values);
       paint();
@@ -4163,14 +4568,24 @@
       const b = e.target.closest ? e.target.closest('[data-pv]') : null;
       if (!b) return;
       const cmd = b.getAttribute('data-pv');
-      if (cmd === 'go') {
+      if (cmd === 'round' && isSequence(cur)) {
+        const plan = sequencePlan(cur), exit = outEdgeOf(cur, 'out');
+        const option = cur.options.find(o => o.id === b.dataset.option);
+        if (!exit || plan.problem || !option || !plan.visible(option, round)) return;
+        const effects = plan.winners[round] === option ? [{varId:plan.variable.id, op:'add', value:1}] : [];
+        if (round + 1 < plan.count) go(cur.id, effects, round + 1);
+        else go(exit.to, effects);
+      } else if (cmd === 'go') {
         const port=b.getAttribute('data-port'), e2 = outEdgeOf(cur, port);
         if(cur.type==='choice'){
           const option=(cur.options||[]).find(o=>o.id===port);
           if(option&&e2&&conditionsPass(option.conditions||[],values))go(e2.to,option.effects);
           return;
         }
-        if(cur.type==='condition'&&conditionExpressions(cur).length&&port!==(conditionsPass(conditionExpressions(cur),values)?'yes':'no'))return;
+        if(cur.type==='condition'){
+          const conditions=conditionExpressions(cur);
+          if(!conditions.length || port!==(conditionNodePass(conditions,values)?'yes':'no'))return;
+        }
         if (e2) go(e2.to);
       } else if (cmd === 'next') {
         const e2 = outEdgeOf(cur, 'out');
@@ -4185,6 +4600,7 @@
       const prev = backStack.pop();
       if (!prev) return;
       cur = nodeById(prev.id) || start;
+      round = prev.round;
       trail = prev.trail;
       values=prev.values||values;
       paint();
@@ -4213,6 +4629,10 @@
 
     nodes.forEach(function (n) {
       if (n.type === 'note' || (n.type === 'ending' && !n.hasOut)) return;
+      if (isSequence(n)) {
+        const {problem} = sequencePlan(n);
+        if (problem) issues.push({ level:'error', text:'「' + titleOf(n) + '」' + problem, nodeId:n.id });
+      }
       const ports = outPorts(n);
       if (!ports.length) return;
       const missing = ports.filter((p) => !outEdgeOf(n, p.port));
@@ -4510,10 +4930,33 @@
         });
       }
 
+      // 连选：沿用画布的行高、换行和折叠状态，不导出展开按钮和悬停高亮。
+      const sequenceBody = ne.querySelector('.seq-body');
+      if (sequenceBody) {
+        rule(X + 1, local(sequenceBody).y, w - 2);
+        for (const row of sequenceBody.querySelectorAll('tr')) {
+          const r = local(row);
+          rule(r.x, r.y + r.h, r.w);
+        }
+        for (const span of sequenceBody.querySelectorAll('.seq-ink')) {
+          const r = local(span), cs = getComputedStyle(span), cl = span.classList;
+          const badge = cl.contains('seq-badge'), index = cl.contains('seq-index');
+          const green = cl.contains('seq-green') || cl.contains('seq-points');
+          const muted = index || cl.contains('seq-hint') || cl.contains('seq-arrow') || span.closest('.seq-foot,.seq-summary thead,.seq-matrix td');
+          const ink = green ? '#78e6d4' : cl.contains('seq-warn') ? t.color : muted ? '#9facbf' : '#eef3fa';
+          if (badge) rect(r.x, r.y, r.w, r.h, 5, 'rgba(43,153,126,0.14)', 'rgba(70,192,161,0.25)');
+          if (index) rect(r.x, r.y, r.w, r.h, 4, 'rgba(137,155,179,0.14)');
+          const center = badge || cs.textAlign === 'center';
+          eachPrintedLine(span, viewScale, (line, y) => {
+            text(line, r.x + (center ? r.w / 2 : 0), r.y + y, parseFloat(cs.fontSize), ink, Number(cs.fontWeight) || 400, center);
+          });
+        }
+      }
+
       // 选项行
       const optsBox = ne.querySelector('.opts');
       ne.querySelectorAll(':scope > .effect-stack .opt-effect').forEach(b=>{const r=local(b),cs=getComputedStyle(b);rect(r.x,r.y,r.w,r.h,5,cs.backgroundColor,cs.borderColor);text(b.textContent,r.x+r.w/2,centerY(r),9.5,cs.color,600,true);});
-      ne.querySelectorAll('.node-conditions .choice-predicate').forEach(badge=>{const bb=local(badge),cs=getComputedStyle(badge);rect(bb.x,bb.y,bb.w,bb.h,5,cs.backgroundColor,cs.borderColor);text(badge.textContent.trim(),bb.x+6,centerY(bb),9.5,cs.color,600);});
+      ne.querySelectorAll('.node-conditions .choice-predicate,.node-conditions .condition-join').forEach(badge=>{const bb=local(badge),cs=getComputedStyle(badge);if(badge.classList.contains('choice-predicate'))rect(bb.x,bb.y,bb.w,bb.h,5,cs.backgroundColor,cs.borderColor);text(badge.textContent.trim(),bb.x+(badge.classList.contains('choice-predicate')?6:0),centerY(bb),badge.classList.contains('choice-predicate')?9.5:9,cs.color,badge.classList.contains('choice-predicate')?600:400);});
       const optEls = Array.prototype.slice.call(ne.querySelectorAll('.opt'));
       if (optsBox && optEls.length) {
         rule(X + 1, local(optsBox).y, w - 2);
@@ -4563,8 +5006,8 @@
     const bg = `x="${x}" y="${y}" width="${w}" height="${h}"`;
     function paint(key, color) {
       if (color === 'card') return 'fill="url(#card)"';
-      const alpha = /^rgba\((\d+,\d+,\d+),([\d.]+)\)$/.exec(color);
-      return alpha ? `${key}="rgb(${alpha[1]})" ${key}-opacity="${alpha[2]}"` : `${key}="${color || 'none'}"`;
+      const alpha = /^rgba\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*([\d.]+)\s*\)$/.exec(color);
+      return alpha ? `${key}="rgb(${alpha[1]},${alpha[2]},${alpha[3]})" ${key}-opacity="${alpha[4]}"` : `${key}="${color || 'none'}"`;
     }
     const lines = [
       '<?xml version="1.0" encoding="UTF-8"?>',
@@ -4770,7 +5213,7 @@
     if(paper!=='white') return scene;
     const colors={card:'#f8fafc','#161d27':'#ffffff','#0f151d':'#ffffff','#27303c':'#c1ccda',
       '#2e3a4b':'#9baec4','#8091ab':'#526885','#bb9aeb':'#7344ab','rgba(255,255,255,0.06)':'#dae2ec'};
-    const inks={'#eef3fa':'#14253c','#edbdd0':'#892342','#d3b5ff':'#663599','#8eacff':'#294e99'};
+    const inks={'#eef3fa':'#14253c','#edbdd0':'#892342','#d3b5ff':'#663599','#8eacff':'#294e99','#78e6d4':'#075c43'};
     const typeInk={start:'#006447',scene:'#184f97',choice:'#804b00',condition:'#663599',ending:'#992349',note:'#475569'};
     for(const [name,ink] of Object.entries(typeInk)) inks[TYPES[name].color]=ink;
     return {...scene,white:true,layers:scene.layers.map(layer=>({...layer,items:layer.items.map(item=>({
@@ -5096,6 +5539,27 @@
       },true);
     }
     el.canvas.addEventListener('pointerdown', onPointerDown);
+    el.nodes.addEventListener('click', e => {
+      const toggle = e.target.closest('.seq-toggle');
+      if (!toggle || S.spaceDown || activeDrag) return;
+      const n = nodeById(toggle.closest('.node').dataset.id);
+      if (!isSequence(n)) return;
+      commitNow();
+      n.sequence.expanded = !n.sequence.expanded;
+      renderNodes(); renderEdges(); commitNow();
+      if (!e.detail) nodeEl(n.id).querySelector('.seq-toggle').focus({preventScroll:true});
+    });
+    el.nodes.addEventListener('pointerover', e => {
+      const cell = e.target.closest('[data-round]');
+      if (cell) highlightRound(cell.closest('table'), cell.dataset.round);
+    });
+    el.nodes.addEventListener('pointerout', e => {
+      const cell = e.target.closest('[data-round]');
+      if (!cell) return;
+      const table = cell.closest('table');
+      const next = e.relatedTarget?.closest?.('[data-round]');
+      if (!next || !table.contains(next)) highlightRound(table, null);
+    });
 
     el.canvas.addEventListener('wheel', function (e) {
       e.preventDefault();
@@ -5104,7 +5568,7 @@
     }, { passive: false });
 
     el.canvas.addEventListener('dblclick', function (e) {
-      if (e.ctrlKey || e.metaKey || e.shiftKey) return;
+      if (e.ctrlKey || e.metaKey || e.shiftKey || e.target.closest('.seq-toggle')) return;
       const nodeElm = e.target.closest ? e.target.closest('.node') : null;
       if (nodeElm) {
         selectNode(nodeElm.getAttribute('data-id'), false);

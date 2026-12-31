@@ -23,8 +23,8 @@ using Microsoft.Web.WebView2.WinForms;
 [assembly: AssemblyTitle("剧情分支编辑器 · Branch Studio")]
 [assembly: AssemblyProduct("Branch Studio")]
 [assembly: AssemblyCompany("XDL")]
-[assembly: AssemblyVersion("1.2.60.0")]
-[assembly: AssemblyFileVersion("1.2.60.0")]
+[assembly: AssemblyVersion("1.2.61.0")]
+[assembly: AssemblyFileVersion("1.2.61.0")]
 
 namespace BranchStudio
 {
@@ -53,6 +53,10 @@ namespace BranchStudio
                     return;
                 }
 
+#if DAV_PREVIEW
+                try { Native.PreparePreview(); }
+                catch { MessageBox.Show("无法创建隔离测试目录，请将试用程序放在可写文件夹中。未打开正式数据。", AppTitle); return; }
+#endif
                 Native.Prepare();
                 try { Environment.CurrentDirectory = Native.CacheDir(); } catch (Exception) { }
                 AppDomain.CurrentDomain.AssemblyResolve += ResolveManaged;
@@ -260,6 +264,9 @@ namespace BranchStudio
             {
                 Dictionary<string, object> info = new Dictionary<string, object>();
                 info["app"] = "Branch Studio";
+#if DAV_PREVIEW
+                info["davPreview"] = true;
+#endif
                 info["dataDir"] = DataDir;
                 info["projectsDir"] = ProjectsDir;
                 info["exportsDir"] = ExportsDir;
@@ -294,6 +301,35 @@ namespace BranchStudio
             }
             if (cmd == "openDir") { OpenDir(Str(args, "which")); return null; }
             throw new Exception("不认识的命令：" + cmd);
+        }
+
+        // Same UI thread as write/trash. Reject stale plans and protect the preceding file before replacement.
+        internal static object DavLocal(string cmd,Dictionary<string,object> args)
+        {
+            string id=Str(args,"id");
+            if(!DavBridge.ValidId(id)) throw new IOException("项目编号不合法。");
+            Directory.CreateDirectory(ProjectsDir);
+            if(!Plain(ProjectsDir) || FindTrash(id)!=null) throw new IOException("项目已移入回收站或目录不可用。");
+            string path=ProjectPath(id);
+            if(File.Exists(path) && (File.GetAttributes(path)&FileAttributes.ReparsePoint)!=0) throw new IOException("项目路径不可用。");
+            string raw=File.Exists(path)?File.ReadAllText(path,Encoding.UTF8):null;
+            string revision=raw==null?"":DavBridge.Hash(raw);
+            if(cmd=="davLocal") return new { text=raw,revision=revision };
+            if(!args.ContainsKey("expected") || revision!=Str(args,"expected")) throw new IOException("本地内容已变化，稍后重新同步。");
+            // Same compare-and-move guard as a cloud replacement; never permanently erase a local project.
+            if(cmd=="davRecycle" && raw!=null) return TrashProject(id,Num(args,"days"));
+            if(cmd!="davApply") throw new IOException("项目已不存在。");
+            string text=Str(args,"text"); var doc=Parse(text);
+            if(Str(doc,"id")!=id || Num(doc,"version")!=2 || !doc.ContainsKey("nodes") || !(doc["nodes"] is object[]) || !doc.ContainsKey("edges") || !(doc["edges"] is object[])) throw new IOException("项目格式不正确。");
+            if(raw!=null) {
+                string backup=Path.Combine(DataDir,".dav-backups",id);
+                Directory.CreateDirectory(backup);
+                if(!Plain(backup) || !Plain(Path.GetDirectoryName(backup))) throw new IOException("备份目录不可用。");
+                string file=Path.Combine(backup,DateTime.UtcNow.ToString("yyyyMMdd-HHmmssfff")+"-"+Guid.NewGuid().ToString("N")+".json");
+                File.Copy(path,file,false);
+                if(DavBridge.Hash(File.ReadAllText(file,Encoding.UTF8))!=revision) throw new IOException("备份校验失败，未写入项目。");
+            }
+            WriteProject(id,text); return true;
         }
 
         private static string ProjectPath(string id)
@@ -625,6 +661,20 @@ namespace BranchStudio
         }
 
         private static string docsDir;
+
+#if DAV_PREVIEW
+        // Isolate both project files and WebView2 storage, without falling back to real data.
+        internal static void PreparePreview()
+        {
+            dataRoot = Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"WebDAV-TestData");
+            docsDir = Path.Combine(dataRoot,"data");
+            cacheDir = Path.Combine(dataRoot,"cache");
+            Directory.CreateDirectory(Path.Combine(docsDir,"projects"));
+            Directory.CreateDirectory(Path.Combine(docsDir,"exports"));
+            Directory.CreateDirectory(cacheDir);
+            if (!Writable(cacheDir) || !Writable(docsDir)) throw new IOException();
+        }
+#endif
 
         // 剧本和导出文件：文档\Branch Studio
         internal static string DocsDir()
@@ -1043,6 +1093,9 @@ namespace BranchStudio
                     return;
                 }
                 if (cmd == "installRelease") {
+#if DAV_PREVIEW
+                    throw new InvalidOperationException("隔离试用版不提供覆盖更新。请使用正式版检查更新。");
+#else
                     if (e.Source != Program.BaseUrl + "index.html" || core.Source != e.Source || updating || setupToken != 0) throw new InvalidOperationException("更新请求无效");
                     string tag = DataStore.Str(parameters, "tag"), digest = DataStore.Str(parameters, "digest");
                     string file = null, originalPath = Application.ExecutablePath;
@@ -1064,8 +1117,18 @@ namespace BranchStudio
                 }
                 return;
                     } finally { updating = false; if (file != null) DesktopUpdate.Cleanup(file); }
+#endif
                 }
-                object data = DataStore.Handle(cmd, parameters);
+                object data;
+                if(cmd.StartsWith("dav",StringComparison.Ordinal)) {
+                    if(e.Source!=Program.BaseUrl+"index.html" || core.Source!=e.Source) return;
+                    if(cmd=="davExitDone") { if(davClosing) { davMayClose=true; BeginInvoke(new Action(Close)); } return; }
+                    if(cmd=="davLocal" || cmd=="davApply" || cmd=="davRecycle") data=DataStore.DavLocal(cmd,parameters);
+                    else {
+                        data=await Task.Run(()=>DavBridge.Handle(cmd,parameters));
+                        if(IsDisposed || core.Source!=Program.BaseUrl+"index.html") return;
+                    }
+                } else data=DataStore.Handle(cmd, parameters);
                 reply = DataStore.Reply(id, true, data, null);
             }
             catch (Exception ex)
@@ -1212,9 +1275,20 @@ namespace BranchStudio
             }
         }
 
+        private bool davClosing,davMayClose;
         private void OnFormClosing(object sender, FormClosingEventArgs e)
         {
             if ((updating || setupState == 1 || setupState == 2) && e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; return; }
+            if(!davMayClose && DavBridge.OnExit && e.CloseReason==CloseReason.UserClosing && setupToken==0 && !updating && core!=null) {
+                if(davClosing) { e.Cancel=true; return; }
+                try {
+                    davClosing=true;
+                    core.PostWebMessageAsJson("{\"davClosing\":true}");
+                    var timeout=new System.Windows.Forms.Timer {Interval=5500};
+                    timeout.Tick+=delegate { timeout.Stop(); timeout.Dispose(); if(!IsDisposed && !davMayClose){ davMayClose=true; Close(); } };
+                    timeout.Start(); e.Cancel=true; return;
+                } catch { davClosing=false; }
+            }
             SaveBounds();
             msgTimer.Stop();
         }

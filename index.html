@@ -76,6 +76,7 @@
       <button class="btn nav-toggle" id="btn-settings" aria-controls="settings-tools" aria-expanded="false">设置</button>
       <div class="nav-panel" id="settings-tools" hidden>
         <label class="palette-row">外观<select id="theme-mode"><option value="dark">深色</option><option value="light">浅色</option><option value="system">跟随系统</option></select></label>
+        <button class="btn" id="dav-settings" hidden>云同步 · WebDAV</button>
         <button class="btn" id="trash-settings">回收站保留时间</button>
         <button class="btn" id="btn-help" aria-haspopup="dialog">使用说明</button>
         <button class="btn" id="check-update">检查更新</button>
@@ -133,6 +134,7 @@
     <span id="stat-endings">0 结局</span>
     <span class="sep"></span>
     <span id="stat-save" class="dim">已自动保存</span>
+    <button id="dav-pill" hidden></button>
     <span class="sep"></span>
     <span id="proj-name" class="proj-name" title="当前项目"></span>
     <div class="grow"></div>

@@ -80,6 +80,9 @@ $args = @(
     "/resource:$wins,lib.WinForms.dll"
     "/resource:$load,native.WebView2Loader.dll"
     "/win32manifest:$here\app.manifest"
+    '/r:System.Security.dll'
+    '/r:System.Xml.dll'
+    "$here\WebDav.cs"
     "$here\Host.cs"
 ) + $iconArg
 
@@ -91,20 +94,6 @@ if ($LASTEXITCODE -ne 0) {
     throw "编译失败（退出码 $LASTEXITCODE）"
 }
 if (-not (Test-Path $exe)) { throw "没有生成 $exe" }
-
-# 用本机的开发证书签名（证书由 desktop/sign.ps1 第一次生成，放在 CurrentUser\My）
-# 不签的话 Windows SmartScreen 每次启动都会拦一下「发布者：未知」
-$cert = Get-ChildItem Cert:\CurrentUser\My | Where-Object { $_.Subject -eq 'CN=XDL' } | Select-Object -First 1
-if ($cert) {
-    $sig = Set-AuthenticodeSignature -FilePath $exe -Certificate $cert -HashAlgorithm SHA256
-    if ($sig.Status -eq 'Valid') {
-        Info "已签名（$($cert.Subject)）"
-    } else {
-        Write-Host "[build] 签名状态 $($sig.Status)：$($sig.StatusMessage)" -ForegroundColor Yellow
-    }
-} else {
-    Write-Host "[build] 没找到本地开发证书，跳过签名（先跑一次 desktop/sign.ps1）" -ForegroundColor Yellow
-}
 
 $size = [math]::Round((Get-Item $exe).Length / 1MB, 2)
 Info "完成：$exe （$size MB）"

@@ -8,6 +8,7 @@
   /* ============================ 常量 ============================ */
 
   const NODE_W = 66;
+  const BODY_LINE_LIMIT = 15;
   const GRID = 24;
   const PAN_BAND = 56;       // 画布边缘的触发范围，单位为屏幕 CSS 像素
   const PAN_SPEED = 320;     // 到达边界时每秒平移的最大像素数，不随缩放变化
@@ -262,8 +263,8 @@
     return !!(n && n.type !== 'note');
   }
 
-  function edgeFromPort(nodeId, port) {
-    return S.doc.edges.filter((e) => e.from === nodeId && e.fromPort === port)[0] || null;
+  function edgeFromPort(nodeId, port, doc = S.doc) {
+    return doc.edges.find((e) => e.from === nodeId && e.fromPort === port) || null;
   }
 
   /* ============================ 文档模型 ============================ */
@@ -308,13 +309,13 @@
   }
 
   function demoDoc() {
-    const s = makeNode('start', 60, 300, { title: '序章', text: '四月的风把樱花吹进教室的窗户，落在摊开的课本上。' });
-    const q = makeNode('scene', 384, 288, {
+    const s = makeNode('start', 0, 0, { title: '序章', text: '四月的风把樱花吹进教室的窗户，落在摊开的课本上。' });
+    const q = makeNode('scene', 0, 0, {
       title: '天台 · 放学后',
       speaker: '我',
       text: '她背对着夕阳站着，手里还攥着一封没送出去的信。风把裙角吹得发皱。'
     });
-    const c = makeNode('choice', 708, 264, {
+    const c = makeNode('choice', 0, 0, {
       title: '她的问题',
       text: '「你……会一直留在这里吗？」她的声音很轻，像是怕被风吹散。'
     });
@@ -324,25 +325,25 @@
       { id: uid('o'), text: '……（沉默地看着她）' }
     ];
 
-    const a = makeNode('scene', 1032, 96, {
+    const a = makeNode('scene', 0, 0, {
       title: '天台 · 光',
       speaker: '她',
       text: '她愣了一下，然后笑起来。眼睛里有光，比夕阳还亮。'
     });
-    const b = makeNode('scene', 1032, 320, {
+    const b = makeNode('scene', 0, 0, {
       title: '天台 · 折信',
       speaker: '她',
       text: '她低下头，把那封信仔细折好，放回口袋。「嗯，也是。」'
     });
-    const d = makeNode('scene', 1032, 548, {
+    const d = makeNode('scene', 0, 0, {
       title: '天台 · 风',
       speaker: '旁白',
       text: '风从两人之间穿过。那句没出口的话，就这么被带走了。'
     });
 
-    const ea = makeNode('ending', 1380, 96, { title: 'TRUE END · 樱花色的答案', text: '那年春天之后，天台上多了一个两个人的约定。' });
-    const eb = makeNode('ending', 1380, 320, { title: 'NORMAL END · 折好的信', text: '信没有送出去。但你们还是并排走下了楼梯。' });
-    const ed = makeNode('ending', 1380, 548, { title: 'BAD END · 沉默的天台', text: '很多年后你才明白，那天她其实在等一句话。' });
+    const ea = makeNode('ending', 0, 0, { title: 'TRUE END · 樱花色的答案', text: '那年春天之后，天台上多了一个两个人的约定。' });
+    const eb = makeNode('ending', 0, 0, { title: 'NORMAL END · 折好的信', text: '信没有送出去。但你们还是并排走下了楼梯。' });
+    const ed = makeNode('ending', 0, 0, { title: 'BAD END · 沉默的天台', text: '很多年后你才明白，那天她其实在等一句话。' });
 
     const nodes = [s, q, c, a, b, d, ea, eb, ed];
     const edges = [
@@ -356,7 +357,7 @@
       { id: uid('e'), from: d.id, fromPort: 'out', to: ed.id, label: '' }
     ];
 
-    return {
+    const doc = {
       version: 1,
       variables: [],
       title: '樱花色的答案',
@@ -365,6 +366,19 @@
       nodes: nodes,
       edges: edges
     };
+    // 仅在创建示例时按本机字体和实际卡片尺寸排一次，首次保存前就有正确的坐标。
+    const layer = document.createElement('div');
+    layer.className = 'nodes';
+    layer.style.cssText = 'visibility:hidden;pointer-events:none';
+    layer.innerHTML = nodes.map(n => nodeHTML(n, doc)).join('');
+    document.body.appendChild(layer);
+    try {
+      const sizes = Object.create(null);
+      for (const card of layer.children) sizes[card.dataset.id] = { w:card.offsetWidth, h:card.offsetHeight };
+      const { positions } = computeLayoutPositions(nodes, edges, sizes, 'tree', NODE_W, 4);
+      for (const n of nodes) Object.assign(n, positions[n.id]);
+    } finally { layer.remove(); }
+    return doc;
   }
 
   /* ============================ 文档规范化 ============================ */
@@ -477,7 +491,7 @@
       const type = TYPES[n0.type] ? n0.type : 'scene';
       const id = typeof n0.id === 'string' && n0.id && !ids.has(n0.id) ? n0.id : uid('n');
       ids.add(id);
-      const n = makeNode(type, Number(n0.x) || 80 + i * 40, Number(n0.y) || 80 + i * 30);
+      const n = makeNode(type, n0.x===0 ? 0 : Number(n0.x) || 80 + i * 40, n0.y===0 ? 0 : Number(n0.y) || 80 + i * 30);
       n.id = id;
       n.w = NODE_W;
       n.title = typeof n0.title === 'string' ? n0.title : '';
@@ -647,6 +661,7 @@
       if (typeof msg === 'string') {
         try { msg = JSON.parse(msg); } catch (e) { return; }
       }
+      if (msg?.davClosing) { Cloud.exit(); return; }
       if (msg?.setupSave) {
         saveForSetup(msg.setupSave);
         return;
@@ -1087,7 +1102,7 @@
       if (!id) return;
       const file = projectFile(doc, id);
       if (this.backend === 'host') {
-        await HOST.call('write', { id: id, text: JSON.stringify(file) });
+        await Cloud.write(id,file);
         return;
       }
       const prior=this.backend==='local' && FSAPI.exportDir && this.listLocal().find(p=>p.id===id);
@@ -1422,6 +1437,7 @@
         commitNow(); clearTimeout(saveTimer); saveTimer=null;
         await Store.write(id,S.doc);
       }
+      if(!restore && Cloud.tracked(id)) await Cloud.skipLocal(id);
       if(erase) await Store.erase(id); else await Store.recycle(id,restore,days);
       if(current) {
         emptyProject(); await rememberProject();
@@ -1457,6 +1473,7 @@
         '</div>' +
         '<div class="proj-tools">' +
           '<button class="btn" data-pv="new">新建项目</button>' +
+          '<button class="btn" data-pv="demo" title="新建一个示例项目，不覆盖当前剧本">载入示例</button>' +
           '<button class="btn" data-pv="import">导入 JSON</button>' +
           '<button class="btn" data-pv="trash">回收站（'+PROJ.trash.length+'）</button>' +
           (Store.backend === 'host' ? '<button class="btn" data-pv="opendir">打开数据文件夹</button>' : '') +
@@ -1503,6 +1520,10 @@
           if (delId) {
             const p = PROJ.list.filter(function (x) { return x.id === delId; })[0];
             const days=trashDays();
+            if(Cloud.tracked(delId)) {
+              Cloud.deleteDialog(p,ref,()=>changeTrash(delId,false,ref,false,days));
+              return;
+            }
             const choice=openModal({title:'删除项目',body:`如何删除「${esc(p.title)}」？移入回收站后 ${days} 天内可还原。附件和导出文件保留。`,footer:'<button class="btn" data-close>取消</button><button class="btn" style="color:#ff8fa3" id="erase-project">彻底删除</button><button class="btn accent" id="cf-ok">移入回收站</button>'});
             $('#cf-ok').onclick=()=>{choice.close();changeTrash(delId,false,ref,false,days);};
             $('#erase-project').onclick=()=>{choice.close();showConfirm('彻底删除「'+p.title+'」？此操作无法撤销，项目不会进入回收站。','确认彻底删除',()=>changeTrash(delId,false,ref,true));};
@@ -1513,6 +1534,7 @@
             await createProject(blankDoc(), '已新建空白剧本');
             return;
           }
+          if (act === 'demo') { ref.close(); loadDemo(); return; }
           if (act === 'import') {
             ref.close();
             el.fileInput.click();
@@ -1642,7 +1664,29 @@
     for (const row of table.rows) row.cells[Number(index) + 1].classList.add('seq-focus');
   }
 
-  function nodeHTML(n) {
+  // 软换行只用于画布（含图片导出），不写入正文、搜索、预览或同步数据。
+  const bodySegments = typeof Intl.Segmenter === 'function' ? new Intl.Segmenter('zh', { granularity:'grapheme' }) : null;
+  const wrappedBodies = new WeakMap();
+  function cardBody(n) {
+    const value = n.text || '';
+    if (value.length <= BODY_LINE_LIMIT) return value;
+    const cached = wrappedBodies.get(n);
+    if (cached?.value === value) return cached.wrapped;
+    const wrapped = value.split(/\r\n?|\n/).map(line => {
+      if (line.length <= BODY_LINE_LIMIT) return line;
+      let out = '', count = 0;
+      for (const part of bodySegments ? bodySegments.segment(line) : line) {
+        if (count === BODY_LINE_LIMIT) { out += '\n'; count = 0; }
+        out += bodySegments ? part.segment : part;
+        count++;
+      }
+      return out;
+    }).join('\n');
+    wrappedBodies.set(n, {value, wrapped});
+    return wrapped;
+  }
+
+  function nodeHTML(n, doc = S.doc) {
     const t = TYPES[n.type] || TYPES.scene;
     const cls = ['node', 'type-' + n.type];
     const sequence = isSequence(n);
@@ -1664,9 +1708,10 @@
     const inPort = hasInPort(n) ? '<span class="port in" data-port="in"></span>' : '';
     const dialogue = n.type === 'start' || n.type === 'scene';
     const speaker = dialogue ? textBlock('speaker', n.speaker) : '';
-    const text = textBlock('node-text', n.text);
+    const copy = cardBody(n);
+    const text = textBlock('node-text', copy);
     let body = speaker || text ? '<div class="node-body">' + speaker + text + '</div>' : '';
-    if(n.type==='ending'&&S.doc.vertical) body+=effectStack(n);
+    if(n.type==='ending'&&doc.vertical) body+=effectStack(n);
     let extra = '';
     let outPort = '';
 
@@ -1680,7 +1725,7 @@
     } else if (t.multi) {
         const ports = outPorts(n);
         extra = (n.type==='condition'&&conditionExpressions(n).length?'<div class="node-conditions">'+conditionBadgesHTML(conditionExpressions(n))+'</div>':'')+'<ul class="opts">' + ports.map((p, i) => {
-          const linked = !!edgeFromPort(n.id, p.port);
+          const linked = !!edgeFromPort(n.id, p.port, doc);
           const option=n.type==='choice'?(n.options||[]).find(o=>o.id===p.port):null;
 
           return '<li class="opt' + (linked ? '' : ' unlinked') + (n.type==='condition'?' condition-'+p.port:'') + '">' +
@@ -1691,18 +1736,18 @@
       }).join('') + '</ul>';
     }
 
-    return '<div class="' + cls.join(' ') + '" data-id="' + esc(n.id) + '" data-type="' + esc(n.type) + '" style="left:' + n.x + 'px;top:' + n.y + 'px;width:' + adaptiveWidth(n) + 'px">' +
-      inPort + head + body + extra + (n.type==='ending'&&!S.doc.vertical?effectStack(n):'') + outPort + '</div>';
+    return '<div class="' + cls.join(' ') + '" data-id="' + esc(n.id) + '" data-type="' + esc(n.type) + '" style="left:' + n.x + 'px;top:' + n.y + 'px;width:' + adaptiveWidth(n, doc, copy) + 'px">' +
+      inPort + head + body + extra + (n.type==='ending'&&!doc.vertical?effectStack(n):'') + outPort + '</div>';
   }
 
   function renderNodes() {
     el.nodes.classList.toggle('vertical', !!S.doc.vertical);
     $('#direction').value = S.doc.vertical ? 'down' : 'right';
     $('#connector').value = S.doc.elbow ? 'elbow' : 'curve';
-    el.nodes.innerHTML = S.doc.nodes.map(nodeHTML).join('');
+    el.nodes.innerHTML = S.doc.nodes.map(n => nodeHTML(n)).join('');
   }
 
-  function adaptiveWidth(n) {
+  function adaptiveWidth(n, doc = S.doc, copy = cardBody(n)) {
     const t = TYPES[n.type] || TYPES.scene;
     const family=getComputedStyle(document.body).fontFamily;
     let probe = adaptiveWidth.probe;
@@ -1712,19 +1757,22 @@
       probe.setAttribute('aria-hidden', 'true');
       probe.style.cssText = 'position:fixed;left:-100000px;top:0;visibility:hidden;pointer-events:none;white-space:nowrap;width:auto;height:auto;';
       const sample = document.createElement('span');
-      sample.style.cssText = 'display:inline-block;white-space:nowrap;position:static;';
+      sample.style.cssText = 'display:inline-block;width:max-content;position:static;';
       probe.appendChild(sample);
       document.body.appendChild(probe);
       adaptiveWidth.probe = probe;
       adaptiveWidth.cache = new Map();
     }
     const cache = adaptiveWidth.cache;
-    const width=(text, size, weight, spacing) => {
-      const key = size + '|' + weight + '|' + spacing + '|' + text;
+    const width=(text, size, weight, spacing, body = false) => {
+      const italic = body && n.type === 'note';
+      const key = [family,size,weight,spacing,body,italic,text].join('|');
       if (cache.has(key)) return cache.get(key);
       // 用真实 DOM 的字体和字形宽度测量，而不是容易选错中文字形的 canvas。
       const sample = probe.firstElementChild;
-      sample.style.fontStyle = 'normal';
+      // pre-line + max-content 保留分行，一次测出最长行；标题和徽标仍按单行测量。
+      sample.style.whiteSpace = body ? 'pre-line' : 'nowrap';
+      sample.style.fontStyle = italic ? 'italic' : 'normal';
       sample.style.fontWeight = String(weight);
       sample.style.fontSize = size + 'px';
       sample.style.fontFamily = family;
@@ -1762,12 +1810,12 @@
       const badgeW=adornments.reduce((sum,s)=>sum+Math.ceil(width(s,9.5,500,0))+16,0)+Math.max(0,adornments.length-1)*4;
       return Math.min(518,Math.max(72,Math.ceil(width(main,12,400,0))+58,badgeW+(condition.length?82:50)));
     }) : [];
-    const options = !optionNeeds.length ? 0 : S.doc.vertical
+    const options = !optionNeeds.length ? 0 : doc.vertical
       ? optionNeeds.reduce((a, b) => a + b, 0) + 2 + (optionNeeds.length - 1)
       : Math.max(...optionNeeds) + 2;
-    // 正文字号 12px、左右内边距 26px、外框 2px。长文在 320px 处换行。
-    const text = String(n.text || '').trim();
-    const bodyText = text ? Math.min(320, Math.ceil(width(text, 12, 400, 0))) + 30 : 0;
+    // 正文按卡片上的实际分行测宽，左右内边距 26px、外框 2px，另留 2px 取整余量。
+    const text = copy.trim();
+    const bodyText = text ? Math.min(320, Math.ceil(width(text, n.type==='note'?11.5:12, 400, 0, true))) + 30 : 0;
     const speaker = String(n.speaker || '').trim();
     const bodySpeaker = speaker ? Math.ceil(width(speaker, 10.5, 600, 0.3)) + 14 + 30 : 0;
     const base=Math.ceil(Math.max(options, Math.min(520, Math.max(84, head, bodyText, bodySpeaker))));
@@ -1790,7 +1838,7 @@
     }
     if(n.type!=='ending'||!n.effects?.length)return base;
     const chip=Math.max(...n.effects.map(f=>Math.ceil(width(effectText(f),9.5,600,0))))+16;
-    return S.doc.vertical?Math.max(base,chip+28):base+chip+14;
+    return doc.vertical?Math.max(base,chip+28):base+chip+14;
   }
 
   function nodeEl(id) {
@@ -2747,11 +2795,952 @@
     return h;
   }
 
-  const APP_VERSION = '1.2.60';
+  /* Windows WebDAV. One file per (project, writer); a version vector, never wall time,
+     determines causality. Only the native host has access to saved credentials. */
+  const Cloud = (() => {
+    const preset = 'https://dav.jianguoyun.com/dav/';
+    const slot = /^bs1-([A-Za-z0-9_-]{1,80})\.([a-f0-9]{32})\.json$/;
+    const marker = /^bs2-([A-Za-z0-9_-]{1,80})\.state\.json$/;
+    const strong = tag => /^"[!#-~]{1,256}"$/.test(tag);
+    // Format 2 readers require a positive timestamp and expire at at + 30 days.
+    // Use a reserved future value so even an older reader won't auto-purge an
+    // undated entry. Never substitute a device clock for a missing server Date.
+    const manualTrash = Date.UTC(9999,11,31);
+    const expiry = m => m.at===manualTrash ? Infinity : m.at+30*DAY;
+    const markerName = id => `bs2-${id}.state.json`;
+    const inBin = m => m?.phase==='trash' || m?.phase==='purging';
+    const stopped = m => !!m && m.phase!=='live';
+    const authFailure = message => /HTTP (401|403)\b/.test(message);
+    const sizeText = n => n>=1048576?(n/1048576).toFixed(2)+' MiB':n>=1024?(n/1024).toFixed(1)+' KiB':n+' B';
+    const eligible = id => /^[a-zA-Z0-9_-]{1,80}$/.test(id) && !id.startsWith('davcopy_');
+    const random = () => crypto.randomUUID().replaceAll('-','');
+    const stamp = () => new Date().toLocaleString('zh-CN',{hour12:false});
+    const digest = async obj => Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',
+      new TextEncoder().encode(JSON.stringify(obj)))),n=>n.toString(16).padStart(2,'0')).join('');
+    const busySave = new Map(), failedSave = new Set();
+    let cfg={}, state=null, pending=null, saveJob, retryJob, retries=0, leaving=false, editing=false;
+    let info='未启用', error=false, view=null, cloudIds=[], cloudIndex=new Map(), needsSync=false;
+    let controls=new Map(), serverNow=0, manager=null;
+    const selected = id => cfg.all || (cfg.ids||'').split(',').includes(id);
+    const call = (cmd,args={}) => HOST.call('dav'+cmd,{scope:cfg.scope,...args},['Verify','Put','Delete'].includes(cmd)?180000:65000);
+    function status(text,bad=false) {
+      info=text; error=bad;
+      const b=$('#dav-pill');
+      b.hidden=!cfg.enabled && !bad;
+      b.textContent=bad?'☁ 需处理':pending?'☁ 同步中':needsSync?'☁ 待同步':'☁ 云同步';
+      b.classList.toggle('dav-bad',bad); b.title=text;
+      if(view) view.refresh();
+      if(manager) manager.render();
+    }
+    function record(text,bad=false) {
+      status(text,bad);
+      if(state) state.log=[{time:stamp(),text},...state.log].slice(0,15);
+    }
+    const persist = () => call('StateSet',{text:JSON.stringify(state)});
+    async function readState() {
+      state=null; cloudIds=[]; cloudIndex=new Map(); controls=new Map(); serverNow=0;
+      if(!cfg.enabled) return;
+      const raw=await call('StateGet');
+      const saved=raw?JSON.parse(raw):{format:1,writer:random(),base:{},cache:{},log:[],conflicts:{}};
+      if(saved.format!==1 || !/^[a-f0-9]{32}$/.test(saved.writer) || !saved.base || !saved.cache || !saved.conflicts || !Array.isArray(saved.log))
+        throw Error('本机同步记录无法识别，已暂停同步');
+      for(const field of ['known','paused','queue']) {
+        if(saved[field]===undefined) saved[field]={};
+        if(!saved[field] || typeof saved[field]!=='object' || Array.isArray(saved[field])) throw Error('删除记录无法识别，已暂停同步');
+      }
+      state=saved;
+      if(!raw) await persist();
+    }
+    // Local metadata such as save time and folder are not edits. Rebuild through the
+    // editor schema, so machine-specific fields cannot be uploaded or used as paths.
+    async function inspectFile(raw,id) {
+      if(!raw || raw.id!==id || raw.version!==2 || !Array.isArray(raw.nodes) || !Array.isArray(raw.edges) || typeof raw.title!=='string')
+        throw Error('剧本格式或编号不匹配，已跳过');
+      const doc=normalizeDoc(raw);
+      if(doc.nodes.length!==raw.nodes.length || doc.edges.length!==raw.edges.length || doc.variables.length!==(raw.variables||[]).length ||
+          doc.nodes.some((n,i)=>n.id!==raw.nodes[i].id || n.type!==raw.nodes[i].type || !Object.hasOwn(TYPES,n.type)))
+        throw Error('剧本含无效节点、连线或变量，未覆盖本地项目');
+      const project=projectFile(doc,id);
+      delete project._folder; delete project.updatedAt;
+      // Node width is recomputed by renderNodes on each screen.
+      for(const n of project.nodes) delete n.w;
+      return {project,hash:await digest(project)};
+    }
+    const covers = (a,b) => Object.keys(b).every(k=>(a[k]||0)>=b[k]);
+    function join(...clocks) {
+      const result={};
+      for(const clock of clocks) for(const [k,n] of Object.entries(clock)) result[k]=Math.max(n,result[k]||0);
+      return result;
+    }
+    function heads(rows) {
+      return rows.filter(a=>!rows.some(b=>a!==b && covers(b.clock,a.clock) && !covers(a.clock,b.clock)));
+    }
+    function cachedSlot(item) {
+      const hit=state.cache[item.name];
+      const listTag=item.listTag??item.etag;
+      return hit?.bytes && listTag===hit.etag && (hit.listTag??hit.etag)===listTag && strong(listTag) ? hit : null;
+    }
+    async function readSlot(item,id,full=false,refresh=full) {
+      const hit=!refresh && !full && cachedSlot(item);
+      if(hit) return hit;
+      const listTag=item.listTag??item.etag;
+      const file=await call('Get',{name:item.name});
+      let env;
+      try { env=JSON.parse(file.text); } catch { throw Error('云端剧本无法解析，未改写本地项目'); }
+      const writer=slot.exec(item.name)[2];
+      if(env?.format!==1 || !env.clock || !env.clock[writer] || Object.keys(env.clock).length>256 ||
+         !Object.entries(env.clock).every(([k,n])=>/^[a-f0-9]{32}$/.test(k) && Number.isSafeInteger(n) && n>0 && n<1e12) ||
+         env.check!==await digest([env.clock,env.project])) throw Error('云端副本版本或校验值异常，未覆盖');
+      const doc=await inspectFile(env.project,id);
+      if(JSON.stringify(doc.project)!==JSON.stringify(env.project))
+        throw Error('云端剧本含不能无损读取的内容，已保留本地版本');
+      const row={name:item.name,listTag,etag:file.etag,revision:file.revision,bytes:file.bytes,clock:env.clock,hash:doc.hash,title:doc.project.title};
+      state.cache[item.name]=row;
+      return full?{...row,project:doc.project}:row;
+    }
+    async function load(row,id) {
+      const fresh=await readSlot(row,id,true);
+      if(row.revision!==fresh.revision) throw Error('同步期间云端已更新，稍后重试');
+      return fresh;
+    }
+    // One conditional control file per project. Trash freezes the exact revisions;
+    // only trash -> purging may release bytes. The last, content-free marker stays
+    // in the directory even after all writers have been offline for months.
+    function tracked(id) {
+      return !!(cfg.enabled && state && eligible(id) && (state.base['@'+id] || cloudIndex.has(id) || state.queue['@'+id]));
+    }
+    async function skipLocal(id) {
+      if(pending || editing || state.queue['@'+id]) throw Error('请先完成同步或撤销待同步删除');
+      const key='@'+id, old=state.paused[key];
+      state.paused[key]='local';
+      try { await persist(); } catch(e) { if(old) state.paused[key]=old; else delete state.paused[key]; throw e; }
+    }
+    function visibleCloud() {
+      cloudIds=[...cloudIndex.keys()].filter(id=>!stopped(controls.get(id)));
+    }
+    async function readControl(item,id,clock) {
+      const cached=controls.get(id);
+      if((clock.now || clock.checked) && cached && strong(item.etag) && item.etag===cached.etag && (cached.listTag??cached.etag)===item.etag) return cached;
+      const file=await call('Get',{name:item.name});
+      clock.checked=true;
+      if(!clock.now) clock.now=file.now||0;
+      let raw;
+      try { raw=JSON.parse(file.text); } catch { throw Error('云端删除记录无法解析，已暂停同步'); }
+      const {check,...m}=raw||{}, parts=m.parts;
+      if(m.format!==2 || m.id!==id || !['trash','purging','gone','live'].includes(m.phase) ||
+          !['all','cloud'].includes(m.kind) || !/^[0-9a-f]{32}$/.test(m.nonce) ||
+          !Number.isSafeInteger(m.serial) || m.serial<1 || !Number.isSafeInteger(m.gen) || m.gen<0 || m.gen>m.serial ||
+          !Number.isSafeInteger(m.at) || m.at<=0 || typeof m.title!=='string' || m.title.length>200 ||
+          !Array.isArray(parts) || parts.length>749 || !!parts.length!==inBin(m) ||
+          !parts.every(p=>Array.isArray(p) && p.length===3 && slot.exec(p[0])?.[1]===id && /^[0-9a-f]{64}$/.test(p[1]) && Number.isSafeInteger(p[2]) && p[2]>0 && p[2]<=8388608) ||
+          new Set(parts.map(p=>p[0])).size!==parts.length || check!==await digest(m))
+        throw Error('云端删除记录校验失败，未更改项目');
+      const prior=state.known['@'+id];
+      if(prior && (m.serial<prior.serial || m.gen<prior.gen || m.serial===prior.serial && file.revision!==prior.revision))
+        throw Error('删除记录已回退，保留本机项目');
+      return {...m,revision:file.revision,etag:file.etag,listTag:item.etag};
+    }
+    function rememberControl(m) {
+      state.known['@'+m.id]={revision:m.revision,serial:m.serial,gen:m.gen,phase:m.phase};
+    }
+    async function scan() {
+      ensureRunning();
+      const listing=await call('List'), files=new Map(), marks=new Map(), names=new Set();
+      const clock={now:listing.now,checked:false};
+      for(const item of listing.items) {
+        const match=marker.exec(item.name), id=(match||slot.exec(item.name))?.[1];
+        if(!id || !eligible(id)) continue;
+        if(names.has(item.name)) throw Error('云端清单包含重复文件，已暂停同步');
+        names.add(item.name);
+        if(match) marks.set(id,await readControl(item,id,clock));
+        else {
+          if(!files.has(id)) files.set(id,[]);
+          files.get(id).push(item);
+        }
+      }
+      for(const key of Object.keys(state.known)) if(!marks.has(key.slice(1)))
+        throw Error('云端删除记录缺失，已暂停同步。请核对账号、目录和网盘历史版本');
+      for(const m of marks.values()) rememberControl(m);
+      serverNow=clock.now; controls=marks; cloudIndex=files; visibleCloud();
+    }
+    function guardTag(row) {
+      // Quoting is not part of the opaque identifier. This comparison only
+      // detects stale listings; a weak GET is still weak and must use a lock.
+      const value=tag=>{
+        const opaque=tag.replace(/^W\//i,'');
+        return strong(opaque)?opaque.slice(1,-1):opaque;
+      };
+      if(row.listTag && row.etag && value(row.listTag)!==value(row.etag))
+        throw reviewRequired('云端目录与文件的版本号不一致，已停止操作。请刷新列表核对版本');
+      return row.etag||row.listTag||'';
+    }
+    async function changeControl(id,fields) {
+      const old=controls.get(id);
+      const m={format:2,id,serial:(old?.serial||0)+1,gen:old?.gen||0,nonce:old?.nonce,kind:old?.kind,
+        at:old?.at,title:'',parts:[],...fields};
+      const text=JSON.stringify({...m,check:await digest(m)});
+      const result=await call('Put',{name:markerName(id),text,previous:old?.revision||'',etag:old?guardTag(old):''});
+      const next={...m,revision:result.revision,etag:result.etag};
+      controls.set(id,next); rememberControl(next); visibleCloud();
+      await persist();
+      return next;
+    }
+    const byName = (a,b) => a.name<b.name?-1:a.name>b.name?1:0;
+    function displayedRows(id) {
+      const files=cloudIndex.get(id)||[];
+      return files.map(f=>state.cache[f.name]).filter((r,i)=>r?.bytes && (r.listTag??r.etag)===files[i].etag).sort(byName);
+    }
+    async function rowsFor(id,refresh=false) {
+      const rows=[];
+      for(const item of cloudIndex.get(id)||[]) rows.push(await readSlot(item,id,false,refresh));
+      return rows.sort(byName);
+    }
+    const frozen = rows => rows.map(r=>[r.name,r.revision,r.bytes]);
+    const sameParts = (a,b) => JSON.stringify(a)===JSON.stringify(b);
+    const listingToken = id => JSON.stringify((cloudIndex.get(id)||[]).map(r=>[r.name,r.etag]).sort());
+    function reviewRequired(message) { return Object.assign(Error(message),{reviewRequired:true}); }
+    function requireFresh(id,revision,token) {
+      if((controls.get(id)?.revision||'')!==revision || (token!==undefined && token!==listingToken(id)))
+        throw reviewRequired('云端已变更，请刷新后重新确认');
+    }
+    async function verifyBin(m) {
+      const rows=await rowsFor(m.id,true);
+      if(!sameParts(m.parts,frozen(rows))) throw Error('回收站副本缺失或有新改动，已停止清理。请核对网盘历史版本');
+      return rows;
+    }
+    async function checkAfterProbe(id,rows) {
+      // If the list cannot prove the copy is unchanged, re-read it after
+      // releasing the probe lock and before committing a destructive intent.
+      if(rows.every(r=>strong(r.etag) && r.etag===r.listTag)) return;
+      if(!sameParts(frozen(rows),frozen(await rowsFor(id))))
+        throw reviewRequired('确认期间云端副本已变化，请刷新列表并重新核对');
+    }
+    async function verifyGuards(rows) {
+      let now=0;
+      for(const row of rows) {
+        const result=await call('Verify',{name:row.name,previous:row.revision,etag:guardTag(row)});
+        if(result.now) now=result.now;
+      }
+      return now;
+    }
+    async function purgeRemote(m) {
+      const id=m.id;
+      if(m.phase==='trash') {
+        const token=listingToken(id), originals=await verifyBin(m);
+        await verifyGuards(originals);
+        await scan(); requireFresh(id,m.revision,token);
+        await checkAfterProbe(id,originals);
+        // Restore and purge compete for the same guarded marker revision.
+        m=await changeControl(id,{phase:'purging',parts:m.parts,title:m.title});
+      }
+      if(m.phase!=='purging') throw Error('项目已不在云端回收站');
+      const parts=new Map(m.parts.map(p=>[p[0],p[1]]));
+      const rows=await rowsFor(id);
+      if(rows.some(r=>parts.get(r.name)!==r.revision)) throw Error('清理期间出现其他版本，已保留');
+      for(const [name,previous] of parts) {
+        const row=rows.find(r=>r.name===name);
+        await call('Delete',{name,previous,marker:m.revision,etag:row?guardTag(row):''});
+        delete state.cache[name];
+      }
+      // Another device may already have removed some parts. Verify the actual
+      // directory before reporting success, including after an interrupted DELETE.
+      await scan();
+      if(cloudIndex.has(id)) throw Error('仍有云端副本，清理待重试');
+      if(controls.get(id)?.phase==='gone') return;
+      requireFresh(id,m.revision);
+      for(const [name] of m.parts) delete state.cache[name];
+      await changeControl(id,{phase:'gone'});
+    }
+    async function submitDeletion(id,q) {
+      const m=controls.get(id);
+      if(m?.nonce===q.nonce && stopped(m)) return m; // A prior PUT succeeded but its reply was lost.
+      requireFresh(id,q.revision,q.token);
+      if(stopped(m)) throw reviewRequired('此项目已在云端回收站，请刷新');
+      const rows=await rowsFor(id,true), tips=heads(rows), clock=join(...tips.map(r=>r.clock));
+      if(!rows.length) throw reviewRequired('云端文件缺失，已保留本机项目');
+      // Compare the exact versions displayed when the user confirmed, not just
+      // a directory token (which may contain only names on some services).
+      if(q.token && !q.parts) throw reviewRequired('旧版待办缺少版本记录');
+      if(q.token && !sameParts(q.parts,frozen(rows)))
+        throw reviewRequired('云端副本已变化');
+      if(!q.token && (!q.base || !covers(q.base.clock,clock) || !covers(clock,q.base.clock) || tips.some(t=>t.hash!==q.base.hash)))
+        throw reviewRequired('云端出现新版本');
+      if(q.base && !covers(clock,q.base.clock)) throw reviewRequired('云端版本回退');
+      const token=listingToken(id);
+      const fileTime=await verifyGuards(rows);
+      await scan(); requireFresh(id,q.revision,token);
+      await checkAfterProbe(id,rows);
+      return changeControl(id,{nonce:q.nonce,phase:'trash',kind:q.kind,at:serverNow||fileTime||manualTrash,title:tips[0].title.slice(0,200),parts:frozen(rows)});
+    }
+    function ensureRunning() {
+      if(!cfg.enabled || !state) throw Error('同步已停止');
+    }
+    function idle(id) {
+      if(PROJ.busy || updateBusy || busySave.has(id)) throw Error('等待本地保存完成');
+      if(failedSave.has(id)) throw Error('本地保存失败，请先重试保存');
+      if(id===PROJ.id && (activeDrag || commitTimer || saveTimer)) throw Error('仍在编辑，稍后再同步');
+    }
+    async function localFile(id) {
+      idle(id);
+      const local=await call('Local',{id});
+      if(local.text===null) return {hash:'',revision:''};
+      return {...await inspectFile(JSON.parse(local.text),id),revision:local.revision};
+    }
+    async function unchanged(id,local) {
+      idle(id);
+      if((await call('Local',{id})).revision!==local.revision) throw Error('本地项目已改变，稍后再同步');
+      if(id===PROJ.id) {
+        const before=snapshot();
+        if(!local.hash || (await inspectFile(projectFile(S.doc,id),id)).hash!==local.hash || before!==snapshot())
+          throw Error('当前画布与磁盘不同，请先保存再同步');
+      }
+      idle(id); ensureRunning();
+    }
+    async function apply(id,project,previous,copy=false) {
+      if(!copy) await unchanged(id,previous);
+      ensureRunning(); idle(id);
+      if(!copy && (leaving || $$('.modal-backdrop').some(b=>!b.querySelector('.dav-pane')) || (id===PROJ.id && document.activeElement?.closest('.inspector'))))
+        throw Error('正在编辑或预览，稍后再接收云端更新');
+      const data=normalizeDoc(project), file=projectFile(data,id);
+      // Keep the editor stable just for the local compare-and-replace, never during HTTP.
+      const app=$('.app'), was=app.inert;
+      if(!copy) app.inert=true;
+      try {
+        await call('Apply',{id,expected:previous.revision,text:JSON.stringify(file)});
+        if(id===PROJ.id) {
+          setDoc(data,{fromCloud:true});
+          el.statSave.textContent='已接收云端更新 '+timeNow();
+        }
+      } finally { if(!copy) app.inert=was; }
+    }
+    async function push(id,local,rows,clock,republish=false) {
+      const name=`bs1-${id}.${state.writer}.json`;
+      const old=rows.find(r=>r.name===name);
+      const next={...clock,[state.writer]:(clock[state.writer]||0)+1};
+      const project=local.project, check=await digest([next,project]);
+      // Recheck the control and directory immediately before a write, not just at
+      // the start of a possibly long sync. Conditional PUT also guards our slot.
+      const revision=controls.get(id)?.revision||'', token=listingToken(id);
+      await scan(); requireFresh(id,revision,token);
+      if(stopped(controls.get(id)) && !republish) throw Error('此项目已停止同步，未上传');
+      await unchanged(id,local);
+      const result=await call('Put',{name,text:JSON.stringify({format:1,clock:next,project,check}),etag:old?.etag||'',previous:old?.revision||''});
+      state.cache[name]={name,...result,clock:next,hash:local.hash,title:project.title};
+      cloudIndex.set(id,[...(cloudIndex.get(id)||[]).filter(r=>r.name!==name),{name,etag:result.etag}]);
+      visibleCloud();
+      return {hash:local.hash,clock:next};
+    }
+    async function reconcile(id,items,choice,stats) {
+      const key='@'+id, gen=controls.get(id)?.gen||0, previous=state.base[key];
+      const base=previous && (previous.gen||0)===gen ? previous : null;
+      const local=await localFile(id);
+      if(!items.length && (previous || controls.has(id))) throw Error('云端版本缺失，已保留本机项目');
+      if(!local.hash && previous && !choice?.download) { stats.skipped++; return; }
+      if(!local.hash && !items.length) return;
+      const rows=[];
+      for(const item of items) { ensureRunning(); rows.push(await readSlot(item,id)); }
+      const tips=heads(rows), clock=join(...tips.map(t=>t.clock));
+      if(base && !covers(clock,base.clock)) throw Error('云端版本缺失或回退，已保留本机数据');
+      const same=tips.every(t=>t.hash===local.hash);
+      const dirty=!!local.hash && local.hash!==base?.hash;
+      let next;
+      if(tips.length && same) next={hash:local.hash,clock};
+      else if(!tips.length || (base && covers(base.clock,clock) && dirty)) {
+        next=await push(id,local,rows,clock); stats.sent++;
+      } else if(local.hash && base && covers(base.clock,clock) && !dirty) {
+        if(!tips.some(t=>t.hash===base.hash)) throw Error('云端版本信息发生异常，未覆盖');
+        next=base;
+      } else if(!dirty && tips.every(t=>t.hash===tips[0].hash) && (!base || covers(tips[0].clock,base.clock))) {
+        const remote=await load(tips[0],id);
+        await apply(id,remote.project,local);
+        next={hash:remote.hash,clock}; stats.got++;
+      } else {
+        // Concurrent heads or unrelated files with the same ID. Preserve every
+        // different remote body as a local-only project before offering a choice.
+        const variants=[...new Map(tips.filter(t=>t.hash!==local.hash).map(t=>[t.hash,t])).values()];
+        const token=await digest([local.hash,tips.map(t=>t.revision).sort()]);
+        const conflict={id,token,title:local.project?.title||tips[0].title,local:!!local.hash,variants:[]};
+        for(const r of variants) {
+          const cid='davcopy_'+(await digest([cfg.scope,id,r.hash])).slice(0,32);
+          const title='云端冲突副本 · '+r.title.slice(0,50)+' · '+r.hash.slice(0,6);
+          const old=await call('Local',{id:cid});
+          if(!old.text) {
+            const remote=await load(r,id);
+            await apply(cid,{...remote.project,title},old,true);
+            stats.copies++;
+          }
+          conflict.variants.push({hash:r.hash,title});
+        }
+        state.conflicts[key]=conflict;
+        if(choice?.id!==id || choice.token!==token) { stats.conflicts++; return; }
+        let chosen=local;
+        if(choice.hash) {
+          const row=variants.find(r=>r.hash===choice.hash);
+          if(!row) throw Error('云端版本变化，请重新选择');
+          const remote=await load(row,id);
+          await apply(id,remote.project,local);
+          chosen=await localFile(id);
+          if(chosen.hash!==remote.hash) throw Error('接收的版本不一致，未上传');
+          stats.got++;
+        }
+        if(!chosen.hash) throw Error('本机项目已不存在');
+        next=await push(id,chosen,rows,clock); stats.sent++;
+      }
+      state.base[key]={...next,gen}; delete state.conflicts[key];
+    }
+    // A deletion only affects the matching, synced identity. An unrelated local
+    // file is never inferred to be a replica just because its ID also exists.
+    async function followDeletion(m,stats,requested=false) {
+      const id=m.id, key='@'+id, base=state.base[key];
+      delete state.conflicts[key];
+      if(m.kind!=='all' || (!requested && (!selected(id) || !base || (base.gen||0)!==m.gen)) ||
+         state.paused[key]===m.nonce || (!requested && state.paused[key]==='local') ||
+         !PROJ.list.some(p=>p.id===id)) return;
+      const local=await localFile(id);
+      if(!local.hash) return;
+      if(!base || local.hash!==base.hash || (base.gen||0)!==m.gen) {
+        const cid='davcopy_'+(await digest([cfg.scope,id,m.nonce,local.hash])).slice(0,32);
+        const title='离线修改副本 · '+local.project.title.slice(0,60);
+        const copy={...local.project,title,id:cid};
+        const old=await call('Local',{id:cid});
+        if(!old.text) await apply(cid,copy,old,true);
+        if((await localFile(cid)).hash!==(await inspectFile(copy,cid)).hash) throw Error('未能核实离线副本，保留原项目');
+        stats.protected++;
+      }
+      // Check the marker AND its frozen slots after preserving the offline edit.
+      // A late upload can change a slot without changing the deletion record.
+      await scan(); requireFresh(id,m.revision);
+      if(m.phase==='trash') await verifyBin(m);
+      else if(cloudIndex.has(id)) {
+        const frozenParts=new Map(m.parts.map(([name,revision])=>[name,revision]));
+        if((await rowsFor(id)).some(row=>frozenParts.get(row.name)!==row.revision))
+          throw Error('已删除项目出现其他云端版本，未改动本机');
+      }
+      await unchanged(id,local);
+      if(leaving || $$('.modal-backdrop').some(b=>!b.querySelector('.dav-pane')) ||
+         (id===PROJ.id && document.activeElement?.closest('.inspector'))) throw Error('正在编辑或预览，稍后处理本机删除');
+      const app=$('.app'), was=app.inert;
+      PROJ.busy=true; app.inert=true;
+      try {
+        await call('Recycle',{id,expected:local.revision,days:trashDays()});
+        if(id===PROJ.id) {
+          emptyProject(); await rememberProject();
+          try { localStorage.removeItem(STORE_KEY); } catch {}
+        }
+        state.paused[key]=m.nonce;
+        stats.removed++;
+        await refreshProjects();
+      } finally { PROJ.busy=false; app.inert=was; }
+    }
+    function planDeletion(id,kind,title,fromManager) {
+      const key='@'+id;
+      return {kind,title,nonce:random(),base:state.base[key],revision:state.known[key]?.revision||'',
+        token:fromManager && cloudIndex.has(id)?listingToken(id):undefined,
+        parts:fromManager?frozen(displayedRows(id)):undefined};
+    }
+    async function enqueue(id,plan) {
+      const key='@'+id;
+      if(state.queue[key]) throw Error('该项目已有待同步删除，请先处理');
+      state.queue[key]=plan;
+      try { await persist(); } catch(e) { delete state.queue[key]; throw e; }
+    }
+    async function finishDeletion(id,stats) {
+      const key='@'+id, q=state.queue[key];
+      if(q.blocked) throw Error(q.blocked);
+      let m;
+      try { m=await submitDeletion(id,q); }
+      catch(err) {
+        // Do not turn a rejected plan into a future unattended deletion, even
+        // if the server later rolls back to the version the user had seen.
+        if(err.reviewRequired || /云端文件已变化|独占写锁|HTTP (404|409|412)\b/.test(err.message)) { q.blocked=err.message; await persist(); }
+        throw err;
+      }
+      await followDeletion(m,stats,true);
+      delete state.queue[key]; stats.confirmed++;
+      await persist();
+    }
+    function statsForSync() {
+      return {got:0,sent:0,copies:0,conflicts:0,skipped:0,protected:0,removed:0,confirmed:0,cleaned:0};
+    }
+    function effects(stats) {
+      return (stats.confirmed?`，云端移入回收站 ${stats.confirmed} 项`:'')+
+        (stats.removed?`，本机移入回收站 ${stats.removed} 项`:'')+
+        (stats.protected?`，已另存 ${stats.protected} 份「离线修改副本」`:'')+
+        (stats.cleaned?`，已清理云端 ${stats.cleaned} 项`:'');
+    }
+    async function cycle(reason,choice) {
+      const stats=statsForSync();
+      const failures=[];
+      if(!state) await readState();
+      ensureRunning();
+      if((reason==='手动'||reason==='配置'||choice?.action) && (saveTimer||commitTimer||busySave.has(PROJ.id)||failedSave.has(PROJ.id))) await saveBeforeInstall();
+      await refreshProjects();
+      if(choice?.action) return operate(choice,stats);
+      await scan();
+      const ids=new Set([...Object.keys(state.queue).map(k=>k.slice(1)),PROJ.id,...PROJ.list.map(p=>p.id),...cloudIds,...controls.keys()]);
+      for(const id of ids) {
+        if(!eligible(id) || (choice && choice.id!==id)) continue;
+        ensureRunning();
+        const key='@'+id, writes=stats.got+stats.sent+stats.copies+stats.removed;
+        try {
+          if(state.queue[key]) await finishDeletion(id,stats);
+          const m=controls.get(id);
+          if(stopped(m)) {
+            await followDeletion(m,stats);
+            if(m.phase==='purging' || m.phase==='trash' && serverNow>=expiry(m)) {
+              await purgeRemote(m); stats.cleaned++;
+            }
+          } else if(selected(id)) {
+            if(PROJ.trash.some(p=>p.id===id) || state.paused[key]==='local') { stats.skipped++; continue; }
+            if(state.paused[key]) delete state.paused[key];
+            await reconcile(id,cloudIndex.get(id)||[],choice,stats);
+          }
+        } catch(err) {
+          failures.push((PROJ.list.find(p=>p.id===id)?.title||id)+'：'+err.message);
+          if(/HTTP |请求已接近|无法连接/.test(err.message)) break;
+        }
+        if(stats.got+stats.sent+stats.copies+stats.removed>writes) await persist();
+      }
+      await refreshProjects();
+      const n=Object.values(state.conflicts).filter(c=>selected(c.id)&&!PROJ.trash.some(p=>p.id===c.id)).length;
+      const report=`${reason} · 上传 ${stats.sent}，接收 ${stats.got}`+effects(stats)+(stats.skipped?`，跳过已删除 ${stats.skipped}`:'')+(n?`，冲突 ${n} 项，请在云同步中选择版本`:'' );
+      if(failures.length) throw Error(report+'。'+failures.slice(0,3).join('；'));
+      state.last=stamp(); record(!cfg.all&&!cfg.ids&&!effects(stats)?'只列出云端项目，尚未选中任何剧本。勾选后点「应用并同步」。':report,!!n);
+      await persist();
+      if(!leaving && (stats.got || stats.copies || n || effects(stats) || reason==='手动')) toast(report);
+    }
+    function run(reason,choice) {
+      if(!cfg.enabled || editing) return Promise.resolve();
+      if(pending) { if(reason==='保存') needsSync=true; return pending; }
+      needsSync=false; clearTimeout(retryJob); clearTimeout(saveJob);
+      pending=Promise.resolve().then(()=>cycle(reason,choice)).then(()=>{ retries=0; }).catch(async err=>{
+        const waiting=Object.keys(state?.queue||{}).length;
+        const blocked=waiting && Object.values(state.queue).every(q=>q.blocked);
+        if(authFailure(err.message)) view?.showLogin();
+        const reasonText=err.message||'云同步失败';
+        const prefix=blocked?`待同步删除 ${waiting} 项已暂停。`:waiting?`待同步删除 ${waiting} 项（可在云端项目中撤销）。`:'';
+        const hint=blocked && !reasonText.includes('撤销')
+          ? (/独占写锁/.test(reasonText)?'请在「云端项目」撤销待同步删除。':'请在「云端项目」核对版本，撤销后重新确认。') : '';
+        record(prefix+reasonText+(hint && !/[。！？]$/.test(reasonText)?'。':'')+hint,true);
+        if(choice?.action && !leaving) toast(info);
+        if(state) await persist().catch(()=>{});
+        if(!leaving && cfg.enabled && !blocked && (!choice?.action||waiting) && !/HTTP (401|403)|请求已接近/.test(err.message)) {
+          const delay=Math.min(300000,30000*2**Math.min(retries++,4));
+          retryJob=setTimeout(()=>run('重试'),delay);
+        }
+      }).finally(()=>{
+        pending=null;
+        if(needsSync && !leaving) schedule();
+        status(info,error);
+      });
+      status('正在同步…'); return pending;
+    }
+    function schedule() {
+      if(!cfg.enabled || !cfg.after || leaving) return;
+      needsSync=true; clearTimeout(saveJob);
+      saveJob=setTimeout(()=>run('保存'),30000);
+      status(info,error);
+    }
+    async function write(id,file) {
+      busySave.set(id,(busySave.get(id)||0)+1);
+      try {
+        await HOST.call('write',{id,text:JSON.stringify(file)});
+        failedSave.delete(id);
+      } catch (e) {
+        failedSave.add(id); throw e;
+      } finally {
+        const left=busySave.get(id)-1;
+        if(left) busySave.set(id,left); else busySave.delete(id);
+      }
+      if(eligible(id) && selected(id) && !state?.paused['@'+id] && !stopped(controls.get(id))) schedule();
+    }
+    async function exit() {
+      leaving=true;
+      try {
+        if(PROJ.id && !PROJ.busy && !activeDrag) await saveBeforeInstall();
+        if(pending) await pending;
+        if(cfg.exit && cfg.enabled) await run('退出');
+      } catch {} finally { window.chrome.webview.postMessage(JSON.stringify({cmd:'davExitDone'})); }
+    }
+    function deleteDialog(p,ref,localOnly) {
+      if(pending || editing) return toast('同步进行中，请稍后再删除');
+      const {id,title}=p, key='@'+id, scope=cfg.scope;
+      if(state.queue[key]) return toast('此项目正等待同步删除，请在「云端项目」中处理');
+      const available=!!state.base[key] && !stopped(controls.get(id)||state.known[key]);
+      const plan=planDeletion(id,'all',title,false);
+      const box=openModal({title:'删除项目',body:`<div class="dav-delete"><b>如何删除「${esc(title)}」？</b>
+        <label><input type="radio" name="dav-range" value="local" checked> 仅从本机移除
+          <small>移入本机回收站，保留 ${trashDays()} 天。不会改动云端或其他设备。</small></label>
+        ${available?`<label><input type="radio" name="dav-range" value="all"> 从所有同步设备删除
+          <small>云端保留 30 天，无法获取服务器时间时需手动清理。其他设备下次同步时移入本机回收站，未上传的改动另存为本地副本。离线时可在「云端项目」撤销待同步删除。</small></label>`:
+          '<div class="dav-note">此项目未在同步中。可在「云端项目」查看副本和云端回收站。</div>'}</div>`,
+        footer:'<button class="btn" data-close>取消</button><button class="btn accent" id="dav-remove">仅从本机移除</button>'});
+      const ok=box.modal.querySelector('#dav-remove');
+      const all=()=>box.modal.querySelector('input:checked').value==='all';
+      box.modal.onchange=()=>{
+        ok.textContent=all()?'从所有同步设备删除':'仅从本机移除';
+        ok.classList.toggle('danger',all()); ok.classList.toggle('accent',!all());
+      };
+      box.modal.querySelector('.modal-foot [data-close]').focus();
+      ok.onclick=()=>{
+        if(pending || editing || scope!==cfg.scope || !state) return toast('同步状态已改变，请稍后重新操作');
+        const everywhere=all(); box.close();
+        if(!everywhere) return localOnly();
+        ref.close(); run('删除项目',{action:'remove',id,plan});
+      };
+    }
+    async function selectProject(id) {
+      if(selected(id)) return;
+      const ids=[...new Set([...(cfg.ids||'').split(',').filter(Boolean),id])].join(',');
+      cfg=await call('Save',{...cfg,ids});
+      view?.pick(id);
+    }
+    async function resumeProject(id,stats,republish) {
+      const key='@'+id, m=controls.get(id);
+      if(republish) {
+        if(m?.phase!=='gone') throw Error('云端状态已改变，请重新确认');
+        const local=await localFile(id);
+        if(!local.hash) throw Error('未找到本机项目');
+        const rows=await rowsFor(id);
+        // Recover an interrupted explicit publish only if our exact new body is
+        // present. Do not incorporate a late writer from a retired generation.
+        if(rows.length && (rows.length!==1 || rows[0].name!==`bs1-${id}.${state.writer}.json` || rows[0].hash!==local.hash))
+          throw Error('清理后又出现其他副本，未重新上传。请核对云端目录');
+        const next=rows.length?{hash:local.hash,clock:rows[0].clock}:await push(id,local,[],{},true);
+        const live=await changeControl(id,{phase:'live',gen:m.gen+1});
+        state.base[key]={...next,gen:live.gen}; stats.sent++;
+      } else {
+        if(stopped(m)) throw Error('此项目已停止同步，请先从云端回收站恢复');
+        if(PROJ.trash.some(p=>p.id===id)) {
+          if(!cloudIndex.has(id)) throw Error('云端项目已不存在，请在本机回收站还原');
+          await rowsFor(id);
+          await Store.recycle(id,true); await refreshProjects();
+        }
+        await reconcile(id,cloudIndex.get(id)||[],{download:true},stats);
+      }
+      delete state.paused[key];
+      await selectProject(id);
+    }
+    async function operate(choice,stats) {
+      const {action,id,plan,targets}=choice, key='@'+id;
+      let note='';
+      if(action==='cancel') {
+        if(state.queue[key]?.nonce!==plan.nonce) throw Error('待处理状态已改变，请刷新');
+        delete state.queue[key];
+        try { await persist(); } catch(e) { state.queue[key]=plan; throw e; }
+        note='已撤销本机待同步请求。若云端此前已确认删除，请在云端回收站恢复。';
+      } else {
+        // Save intent before the first HTTP request, without removing anything
+        // locally until the remote acknowledgement is known.
+        if(action==='remove') await enqueue(id,plan);
+        await scan();
+        if(action==='refresh') {
+          // Prioritise unnamed / changed listings so a first page of uncacheable
+          // ETags cannot starve all later entries on every refresh.
+          const batch=cloudIds.filter(k=>cloudIndex.get(k).some(r=>!cachedSlot(r)));
+          const displayed=k=>displayedRows(k).length===cloudIndex.get(k).length;
+          batch.sort((a,b)=>Number(displayed(a))-Number(displayed(b)));
+          for(const k of batch.slice(0,15)) await rowsFor(k);
+          note=`云端 ${cloudIds.length} 个项目`+(batch.slice(15).some(k=>!displayed(k))?'。继续刷新可读取更多名称。':'，已刷新。');
+        } else if(action==='remove' || action==='retry') {
+          await finishDeletion(id,stats);
+          const entry=controls.get(id);
+          note='删除已确认'+effects(stats);
+          if(entry?.phase==='trash') note+=entry.at===manualTrash?'。未获取服务器时间，此项仅可手动清理。':'。正文仍在「云端回收站」，可恢复或彻底删除。';
+        } else if(action==='purge') {
+          for(const [target,revision] of targets) {
+            requireFresh(target,revision);
+            await purgeRemote(controls.get(target)); stats.cleaned++;
+          }
+          note=`已清理 ${stats.cleaned} 个项目的云端内容。`;
+        } else {
+          requireFresh(id,choice.revision,choice.token);
+          const m=controls.get(id);
+          if(action==='restore') {
+            if(m?.phase!=='trash') throw Error('该项目不在可恢复状态');
+            await verifyBin(m);
+            await changeControl(id,{phase:'live'});
+            note='已恢复云端副本。本机如需恢复，请在「云端项目」中选择恢复到本机。';
+          } else if(action==='resume' || action==='republish') {
+            await resumeProject(id,stats,action==='republish');
+            note=stats.conflicts?'版本冲突，已保留副本。请返回云同步面板选择版本。':`已启用同步 · 上传 ${stats.sent}，接收 ${stats.got}`;
+          }
+        }
+      }
+      await refreshProjects(); record(note,!!stats.conflicts); await persist();
+      if(!manager && !leaving) toast(note);
+    }
+    function openManager() {
+      if(manager || !state || pending || editing) return;
+      let bin=false;
+      const ref=openModal({title:'云端项目',wide:true,body:`<div class="dav-pane dav-manager">
+        <div class="dav-line"><div class="dav-tabs"><button class="btn" id="dav-active">项目</button><button class="btn" id="dav-bin">云端回收站</button></div><button class="btn" id="dav-refresh">刷新列表</button></div>
+        <div class="dav-note" id="dav-summary"></div><div id="dav-rows"></div><div id="dav-feedback" role="status"></div>
+        </div>`,footer:'<button class="btn danger" id="dav-empty" hidden>清空云端回收站</button><div class="grow"></div><button class="btn" data-close>返回云同步</button>',onClose:()=>{manager=null;}});
+      const q=name=>ref.modal.querySelector('#dav-'+name);
+      const btn=(act,text,danger=false)=>`<button class="mini${danger?' danger':''}" data-dav-do="${act}">${text}</button>`;
+      function listed() { return [...controls.values()].filter(inBin); }
+      function describe(id) {
+        const key='@'+id, m=controls.get(id), local=PROJ.list.find(p=>p.id===id), trash=PROJ.trash.find(p=>p.id===id);
+        // A failed operation may refresh the directory but not the displayed
+        // titles. Don't offer to remove a new revision under an old name.
+        const files=cloudIndex.get(id)||[], rows=displayedRows(id);
+        const tips=heads(rows), queue=state.queue[key];
+        const title=m?.title||queue?.title||tips[0]?.title||local?.title||trash?.title||id;
+        const bytes=bin?m.parts.filter(([name])=>files.some(f=>f.name===name)).reduce((n,r)=>n+r[2],0):rows.reduce((n,r)=>n+r.bytes,0);
+        let label, buttons='';
+        if(bin) {
+          const days=serverNow?Math.max(0,Math.ceil((expiry(m)-serverNow)/DAY)):null;
+          label=(m.kind==='cloud'?'仅云端':'所有同步设备')+' · '+(m.phase==='purging'?'清理待重试':m.at===manualTrash?'无服务器时间，需手动清理':days===null?'等待服务器时间':days?`剩余 ${days} 天`:'已到期，待清理');
+          if(m.phase==='trash') buttons+=btn('restore','恢复到云端');
+          buttons+=btn('purge',m.phase==='purging'?'重试清理':'彻底删除',true);
+        } else if(queue) {
+          label=(queue.blocked?`待同步删除已暂停 · ${queue.blocked}`:'待同步删除')+' · '+(queue.kind==='cloud'?'仅云端':'所有同步设备');
+          buttons=(queue.blocked?'':btn('retry','重试'))+btn('cancel','撤销待同步删除');
+        } else if(stopped(m)) {
+          label=inBin(m)?'已停止同步 · 云端回收站':'仅本机 · 已停止同步';
+          buttons=inBin(m)?btn('bin','查看回收站'):btn('republish','重新启用同步');
+        } else if(!files.length) {
+          label=state.base[key]?'云端版本待核对':'仅本机';
+          if(!state.base[key]) buttons=btn('resume','上传并同步');
+        } else {
+          const conflict=!!state.conflicts[key] || new Set(tips.map(r=>r.hash)).size>1;
+          const active=selected(id) && !state.paused[key] && !!state.base[key];
+          label=conflict?'版本冲突':!local?(trash?'本机回收站 · 云端保留':'仅云端'):active?'已启用同步':state.paused[key]?'本机已暂停同步':'未启用同步';
+          buttons=btn('resume',conflict?'处理冲突':!local?(trash||state.base[key]?'恢复到本机':'下载并同步'):active?'立即同步':'启用同步');
+          if(rows.length===files.length) buttons+=btn('cloud','仅删除云端副本',true)+btn('all','从所有同步设备删除',true);
+          else label+=' · 请刷新列表核对版本后再删除';
+        }
+        if(files.length) label+=' · '+(Number.isFinite(bytes)&&bytes>0?sizeText(bytes):'大小待刷新');
+        return {id,title,bytes,html:`<div class="dav-row" data-dav-id="${esc(id)}"><div class="dav-main"><b>${esc(title)}</b><div class="dav-note">${esc(label)}</div><div class="dav-note">编号：${esc(id)}</div></div><div class="dav-actions">${buttons}</div></div>`};
+      }
+      function render() {
+        if(!ref.modal.isConnected) return;
+        const queued=Object.keys(state.queue).map(k=>k.slice(1));
+        const ids=bin?listed().map(m=>m.id):[...new Set([...queued,...cloudIds,...PROJ.list.map(p=>p.id)])].filter(eligible);
+        const rows=ids.map(describe);
+        q('active').textContent='项目'+(queued.length?` · 待处理 ${queued.length}`:'');
+        q('bin').textContent=`云端回收站 (${listed().length})`;
+        q('active').classList.toggle('accent',!bin); q('bin').classList.toggle('accent',bin);
+        q('summary').textContent=bin?`${rows.length} 项 · ${sizeText(rows.reduce((n,r)=>n+r.bytes,0))}。有服务器时间的项目在 30 天后联网同步时清理。清空不影响本机回收站和导出文件。`:
+          `目录：${cfg.folder}。每个项目合并显示各设备副本。上传、下载会为该项目启用同步。`;
+        q('rows').innerHTML=rows.map(r=>r.html).join('')||`<div class="proj-empty">${bin?'云端回收站为空':'暂无项目'}</div>`;
+        q('feedback').textContent=info; q('feedback').classList.toggle('dav-bad',error);
+        q('empty').hidden=!bin||!rows.length;
+        for(const n of ref.modal.querySelectorAll('button:not([data-close])')) n.disabled=!!pending;
+      }
+      function confirmPurge(targets,subject) {
+        const list=targets.map(m=>[m.id,m.revision]);
+        showConfirm(`${subject}？将永久删除所列项目的所有云端剧本副本，无法从云端恢复。本机回收站和独立备份不受影响。`,'确认彻底删除',()=>run('清理回收站',{action:'purge',targets:list}));
+      }
+      q('active').onclick=()=>{bin=false;render();}; q('bin').onclick=()=>{bin=true;render();};
+      q('refresh').onclick=()=>run('刷新列表',{action:'refresh'});
+      q('empty').onclick=()=>confirmPurge(listed(),`清空云端回收站中的 ${listed().length} 个项目`);
+      q('rows').onclick=e=>{
+        const button=e.target.closest('[data-dav-do]'); if(!button || pending) return;
+        const action=button.dataset.davDo, id=button.closest('[data-dav-id]').dataset.davId;
+        const {title}=describe(id), m=controls.get(id), key='@'+id;
+        const request={action,id,revision:m?.revision||'',token:listingToken(id)};
+        if(action==='bin') { bin=true; render(); return; }
+        if(action==='purge') return confirmPurge([m],`彻底删除云端的「${title}」（编号：${id}）`);
+        if(action==='retry'||action==='cancel') return run('待同步删除',{...request,plan:state.queue[key]});
+        if(action==='all'||action==='cloud') {
+          const plan=planDeletion(id,action,title,true);
+          const what=action==='cloud'?'仅删除云端副本':'从所有同步设备删除';
+          const scope=action==='cloud'?'保留各设备上的本机项目并停止该项目同步，选择「全部」也不会重传。':'本机副本移入本机回收站，其他同步设备下次同步时处理。未上传的改动将另存为本地副本。';
+          return showConfirm(`「${title}」（编号：${id}）${what}？${scope}云端版本在回收站保留 30 天，无法获取服务器时间时需手动清理。`,what,()=>run('删除项目',{action:'remove',id,plan}));
+        }
+        if(action==='restore') return showConfirm(`恢复「${title}」的云端副本？已启用此项目的设备将可再次同步。`,'恢复到云端',()=>run('恢复',{...request}));
+        if(action==='republish') return showConfirm(`将本机「${title}」重新上传为新的云端版本？其他设备的旧副本不会覆盖此版本。`,'重新启用同步',()=>run('重新上传',request));
+        if(state.conflicts[key] && selected(id)) { ref.close(); view?.conflict(); return; }
+        run('单项同步',request);
+      };
+      manager={render}; render(); run('刷新列表',{action:'refresh'});
+    }
+    async function open() {
+      if(view?.active() || Store.backend!=='host') return;
+      await refreshProjects();
+      if(view?.active()) return;
+      const opts=[['startup','启动时'],['after','保存后 30 秒'],['poll','每 5 分钟'],['exit','退出前尝试']];
+      const ref=openModal({title:'云同步 · WebDAV',wide:true,body:`<div class="dav-pane">
+        <button id="dav-manage" aria-haspopup="dialog" aria-labelledby="dav-manage-title" aria-describedby="dav-manage-note">
+          <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 18a5 5 0 0 1-.7-9.95A7 7 0 0 1 18.6 9 4.5 4.5 0 0 1 18 18H6Z"/><path d="M9 12h6m-6 3h4"/></svg>
+          <span><b id="dav-manage-title">云端项目与回收站</b><span id="dav-manage-note"></span></span>
+          <span class="dav-enter" aria-hidden="true">进入管理</span>
+        </button>
+        <details id="dav-login"><summary id="dav-fold"><b>账号设置</b><span id="dav-profile"></span><span class="dav-disclosure"><span>修改账号</span><span>收起</span></span></summary>
+        <div class="dav-grid">
+          <label>服务<select id="dav-kind"><option value="nut">坚果云</option><option value="other">自定义 WebDAV</option></select></label>
+          <label>远程目录<input id="dav-folder" maxlength="64" placeholder="BranchStudio"></label>
+          <label class="dav-wide" id="dav-address">服务器地址<input type="url" id="dav-server" autocomplete="off"></label>
+          <label>账号<input id="dav-account" autocomplete="off" placeholder="坚果云账号"></label>
+          <label>应用密码<input type="password" id="dav-pass" autocomplete="new-password"></label>
+        </div>
+        <div class="dav-note" id="dav-tip"></div>
+        <div class="dav-line dav-login-actions"><button class="btn" id="dav-forget">清除授权</button><button class="btn" id="dav-test">测试连接</button><button class="btn accent" id="dav-save">保存设置</button></div>
+        </details>
+        <div class="dav-line"><label><input type="checkbox" id="dav-on"> <b>启用双向同步</b></label><span class="dav-note" id="dav-last"></span></div>
+        <div class="dav-line dav-trigger">${opts.map(([k,t])=>`<label><input type="checkbox" id="dav-${k}"> ${t}</label>`).join('')}</div>
+        <div class="dav-line"><b>同步项目</b><button class="btn" id="dav-names" title="读取未选中云端副本的标题，不写入本机项目，每次最多 15 份" hidden>读取云端名称</button><label><input type="checkbox" id="dav-all"> 全部（含新增项目）</label></div>
+        <div class="dav-items" id="dav-items"></div>
+        <div class="dav-note">启用后，保存或应用设置会立即同步所选剧本。只管理云端时可不选项目。云端剧本是可读的 JSON，请勿与旧版共用目录。</div>
+        <div id="dav-conflicts"></div>
+        <details><summary>同步记录</summary><div id="dav-log"></div></details>
+        </div>`,footer:'<div id="dav-result" role="status"></div><button class="btn accent" id="dav-apply" hidden></button><button class="btn accent" id="dav-now">立即同步</button>',onClose:()=>{view=null;}});
+      const q=s=>ref.modal.querySelector('#dav-'+s);
+      let changed=false, task=false, notice='', bad=false;
+      const login=q('login');
+      const showLogin=()=>{ login.open=true; q('fold').scrollIntoView({block:'nearest'}); };
+      const accountChanged=()=>!!q('pass').value || ['account','folder','server'].some(k=>q(k).value.trim()!==(cfg[k]||''));
+      function describeService() {
+        const nut=q('kind').value==='nut';
+        q('address').hidden=q('server').readOnly=nut;
+        q('account').placeholder=nut?'坚果云账号':'WebDAV 账号';
+        q('tip').textContent=(nut?'坚果云网页 → 账户信息 → 安全选项 → 第三方应用管理。请勿填写登录密码。':'请使用 HTTPS 地址。')+'应用密码由 Windows 在本机加密保存。';
+      }
+      const picks=new Set((cfg.ids||'').split(',').filter(Boolean));
+      const unnamed=()=>cloudIds.filter(id=>!PROJ.list.some(p=>p.id===id) && !cloudIndex.get(id).some(r=>state?.cache[r.name]?.title));
+      const projects=()=>{
+        const names=new Map(PROJ.list.map(p=>[p.id,p.title]));
+        for(const id of [...cloudIds,...picks]) if(!names.has(id)) {
+          const meta=Object.values(state?.cache||{}).find(r=>slot.exec(r.name)?.[1]===id);
+          names.set(id,(PROJ.trash.some(p=>p.id===id)?'已移入回收站 · ':'云端 · ')+(meta?.title||id));
+        }
+        q('items').innerHTML=[...names].filter(([id])=>eligible(id)).map(([id,title])=>`<label><input type="checkbox" value="${esc(id)}" ${picks.has(id)?'checked':''}> ${esc(title)}${id===PROJ.id?' · 当前':''}${stopped(controls.get(id))||state?.paused['@'+id]?' · 已暂停，请在云端项目中恢复':''}</label>`).join('')||'暂无可选项目。启用同步后可在「云端项目与回收站」查看云端剧本。';
+        q('items').hidden=q('all').checked;
+      };
+      const loadForm=()=>{
+        for(const key of ['account','folder','server']) q(key).value=cfg[key]||'';
+        q('kind').value=cfg.server===preset?'nut':'other'; describeService();
+        q('pass').value='';
+        q('on').checked=!!cfg.enabled; q('all').checked=!!cfg.all;
+        for(const [k] of opts) q(k).checked=!!cfg[k];
+        projects(); changed=false;
+      };
+      function refresh() {
+        if(!ref.modal.isConnected) return;
+        const busy=task||!!pending;
+        const dirtyLogin=accountChanged();
+        const apply=changed&&cfg.hasPassword&&!dirtyLogin;
+        q('profile').textContent=dirtyLogin?'未保存':cfg.hasPassword?(cfg.server===preset?'坚果云':'自定义 WebDAV')+' · '+cfg.folder:'尚未配置';
+        q('pass').placeholder=cfg.hasPassword&&q('account').value.trim()===cfg.account&&q('server').value.trim()===cfg.server?'已保存，留空不更改':'第三方应用密码';
+        q('last').textContent=state?.last?'上次完成 '+state.last:'尚未完成同步';
+        q('result').textContent=notice||info;
+        q('result').classList.toggle('dav-bad',notice?bad:error);
+        q('log').textContent=state?.log.map(r=>r.time+'  '+r.text).join('\n')||'暂无记录';
+        for(const n of ref.modal.querySelectorAll('input,select,.dav-login-actions button,.modal-foot button')) n.disabled=busy;
+        q('apply').hidden=!apply; q('now').hidden=!!apply;
+        q('apply').textContent=q('on').checked?'应用并同步':'应用同步选项';
+        q('now').disabled=busy||!cfg.enabled||changed;
+        q('manage').disabled=busy||!cfg.enabled||!state||changed;
+        q('manage-note').textContent=busy?'正在处理，请稍候…':apply?'请先应用同步选项':dirtyLogin?'请先保存账号设置':!cfg.enabled?'启用双向同步并保存后，即可管理云端剧本':!state?'请检查账号设置':'下载剧本、恢复或清理云端副本';
+        q('names').hidden=!cfg.enabled||q('all').checked||!unnamed().length;
+        q('names').disabled=busy||changed;
+        q('now').textContent=pending?'同步中…':'立即同步';
+        q('forget').hidden=!cfg.hasPassword&&!error;
+        if(!busy && !changed) projects();
+        q('conflicts').replaceChildren();
+        for(const c of Object.values(state?.conflicts||{})) {
+          if(!selected(c.id) || PROJ.trash.some(p=>p.id===c.id)) continue;
+          const box=document.createElement('div'); box.className='dav-conflict';
+          const t=document.createElement('b'); t.textContent='版本冲突 · '+c.title; box.append(t);
+          for(const item of [...(c.local?[{title:'保留本机',hash:''}]:[]),...c.variants]) {
+            const button=document.createElement('button'); button.className='btn';
+            button.textContent=item.hash?'采用 '+item.title:item.title; button.disabled=busy||changed;
+            button.onclick=()=>showConfirm('选择的版本将成为后续同步的主版本。云端冲突副本保留在本地，替换前会备份原项目。','确认使用',()=>{notice='';run('解决冲突',{id:c.id,token:c.token,hash:item.hash});});
+            box.append(button);
+          }
+          q('conflicts').append(box);
+        }
+      }
+      function params() {
+        const a={enabled:q('on').checked,all:q('all').checked,ids:[...picks].join(',')};
+        for(const [k] of opts) a[k]=q(k).checked;
+        for(const k of ['account','folder','server']) a[k]=q(k).value.trim();
+        a.password=q('pass').value; return a;
+      }
+      async function act(which) {
+        if(task||pending) return;
+        task=editing=true; bad=false; notice=which==='Test'?'连接中…':'处理中…'; refresh();
+        let start=false;
+        try {
+          if(which==='Names') {
+            const batch=unnamed().slice(0,15);
+            for(const id of batch) await readSlot(cloudIndex.get(id)[0],id);
+            await persist();
+            notice='已读取 '+batch.length+' 个远程项目的名称，未导入或上传剧本。';
+          } else if(which==='Test') {
+            await call('Test',params());
+            // 测试不写入配置。新账号还需要明确保存，不能把保存入口一起藏起来。
+            login.open=!cfg.hasPassword||accountChanged();
+            notice=login.open?'连接成功，未上传剧本。请点「保存设置」使修改生效。':'连接成功，已验证服务器根目录读取权限。';
+          } else {
+            clearTimeout(saveJob); clearTimeout(retryJob); needsSync=false;
+            cfg=await call(which,which==='Forget'?{}:params());
+            picks.clear(); for(const id of (cfg.ids||'').split(',').filter(Boolean)) picks.add(id);
+            loadForm(); await readState();
+            if(!cfg.enabled) login.open=!cfg.hasPassword;
+            start=!!cfg.enabled; notice=''; status(start?'设置已保存':which==='Forget'?'已清除本机授权':'设置已保存，双向同步已关闭');
+          }
+        } catch(e) { notice=e.message; bad=true; if(which!=='Names'||authFailure(e.message)) showLogin(); }
+        finally { editing=task=false; refresh(); }
+        if(start) {
+          await run('配置');
+          if(!error && !changed) login.open=false;
+        }
+      }
+      view={refresh,showLogin:()=>{notice='';showLogin();},active:()=>ref.modal.isConnected,pick:id=>picks.add(id),conflict:()=>q('conflicts').scrollIntoView({block:'nearest'})};
+      loadForm(); login.open=!cfg.hasPassword||authFailure(info); refresh();
+      ref.modal.addEventListener('input',e=>{
+        if(e.target===q('kind')) {
+          q('server').value=q('kind').value==='nut'?preset:''; q('pass').value=''; describeService();
+        }
+        changed=true; bad=false;
+        notice=accountChanged()||!cfg.hasPassword?'请在「账号设置」中保存修改':q('on').checked?'应用后将立即同步所选剧本':'同步选项尚未生效';
+        if(e.target.closest('#dav-items')) { if(e.target.checked) picks.add(e.target.value); else picks.delete(e.target.value); }
+        if(cfg.hasPassword && ['dav-account','dav-kind','dav-server','dav-folder'].includes(e.target.id)) {
+          picks.clear(); q('all').checked=false; q('on').checked=false;
+          if(e.target.id!=='dav-folder') q('pass').value='';
+          q('items').querySelectorAll('input').forEach(n=>{ n.checked=false; });
+          notice='服务、账号或目录已更改。请确认目标后重新启用并选择剧本。';
+        }
+        q('items').hidden=q('all').checked; refresh();
+      });
+      q('test').onclick=()=>act('Test');
+      q('names').onclick=()=>act('Names');
+      q('manage').onclick=()=>{notice='';openManager();};
+      q('save').onclick=()=>act('Save');
+      q('apply').onclick=()=>{ if(cfg.hasPassword&&!accountChanged()) act('Save'); else showLogin(); };
+      q('forget').onclick=()=>showConfirm('停止同步并清除本机账号与应用密码？不会删除云端剧本。如需撤销授权，请到服务商管理页操作。','清除',()=>act('Forget'));
+      q('now').onclick=()=>{notice='';run('手动');};
+    }
+    async function start() {
+      if(Store.backend!=='host') return;
+      $('#dav-settings').hidden=false;
+      $('#dav-settings').onclick=$('#dav-pill').onclick=()=>open().catch(e=>toast(e.message));
+      try {
+        cfg=await call('Status'); await readState();
+        const waiting=Object.keys(state?.queue||{}).length;
+        status(waiting?`待同步删除 ${waiting} 项，请在「云端项目」中处理`:cfg.enabled?state.log[0]?.text||'等待同步':'未启用',!!waiting||!!Object.keys(state?.conflicts||{}).length);
+        if(cfg.enabled && cfg.startup) run('启动');
+      } catch(e) { status(e.message,true); }
+      setInterval(()=>{if(cfg.poll&&!leaving&&!needsSync&&!view?.active()) run('定时');},300000);
+      window.addEventListener('online',()=>{if((cfg.after||cfg.poll)&&!leaving) run('联网');});
+    }
+    return {write,start,exit,tracked,skipLocal,deleteDialog};
+  })();
+
+  const APP_VERSION = '1.2.61';
   const VERSION_NOTES = [
-    '- 连续条件默认按「并且」组合；画布、预览和 PNG / SVG 导出隐藏默认连接词，让条件更紧凑。',
-    '- 右侧条件编辑器保留「并且」和「或者」选择；只有明确的「或者」分组会在条件节点中显示连接词。',
-    '- 修复右侧条件面板中默认连接项显示为空的问题，重新打开项目后仍会正确显示并保持原有判断逻辑。'
+    '- 画布节点正文每行最多 15 个字，手动换行后按最长一行重新计算宽度。自动换行同样用于图片导出，不改动剧本原文。',
+    '- 修复自带示例中节点重叠、连线折返的问题。「项目 → 载入示例」可新建一份按当前样式排好的示例。',
+    '- Windows 独立版新增「设置 → 云同步」，支持坚果云与自定义 WebDAV，可选择全部或指定剧本。',
+    '- WebDAV 账号设置保存后自动折叠，修改同步项目无需展开。云同步面板顶部可直接进入「云端项目与回收站」。',
+    '- 支持启动、保存后、定时和退出前同步。断网时仍可本地保存，联网后重试。',
+    '- 两台设备分别修改时保留冲突副本，接收更新前备份本地项目。',
+    '- 新增「云端项目与回收站」，可仅从本机移除、仅删除云端副本，或从所有同步设备删除。',
+    '- 云端回收站默认保留 30 天，支持恢复和提前清空。离线删除可在同步前撤销，未上传的改动会另存为本地副本。',
+    '- 修复部分 WebDAV 服务因版本号格式不同而无法删除云端副本的问题。无法读取服务器时间时仍可手动清理，不会自动过期。'
   ].join('\n');
   const RELEASE_REPO = 'XDL1109/branch-studio';
   const RELEASE_URL = 'https://github.com/' + RELEASE_REPO + '/releases/';
@@ -2826,6 +3815,12 @@
     $('#update-fallback').innerHTML = release || updateError ? releaseLink(release?.tag) : '';
   }
   function latestRelease() {
+    if (Store.info?.davPreview) {
+      $('#check-update').hidden=true;
+      $('#update-status').textContent='v'+APP_VERSION+' · 隔离试用版 · 云端回收站';
+      $('.brand-text i').textContent='WebDAV 回收站试用版';
+      return;
+    }
     if (checkingRelease) return checkingRelease;
     if (updateBusy) return;
     release = null; updateError = '';
@@ -4440,6 +5435,7 @@
       footer: '<div class="grow"></div><button class="btn" data-close>取消</button>' +
         '<button class="btn" id="cf-ok" style="background:rgba(255,95,122,.14);color:#ff8fa3">' + esc(okText || '确定') + '</button>'
     });
+    if ($('.dav-manager')) ref.modal.querySelector('.modal-foot [data-close]').focus();
     ref.modal.querySelector('#cf-ok').addEventListener('click', function () {
       ref.close();
       onOk();
@@ -5312,7 +6308,7 @@
     initHistory();
     if (opts.fit !== false) fitView();
     updateProjectLabel();
-    autosave();
+    if (!opts.fromCloud) autosave();
     if (opts.notice) toast(opts.notice);
   }
 
@@ -5429,11 +6425,16 @@
       if (searchState.ref) { e.preventDefault(); closeNodeSearch(); return; }
       closeContextMenu();
       const backs = $$('.modal-backdrop');
-      if (backs.length) { backs[backs.length - 1].remove(); return; }
+      if (backs.length) {
+        const top=backs[backs.length-1], close=top.querySelector('.modal-x');
+        if(close) close.click(); else top.remove();
+        return;
+      }
       clearSelection();
       return;
     }
 
+    if ($('.dav-pane,.dav-delete')) return;
     const mod = e.ctrlKey || e.metaKey;
     if (mod && e.key.toLowerCase() === 'f') {
       e.preventDefault();
@@ -5721,6 +6722,7 @@
       window.__bs.backend = Store.backend;
       window.__bs.hostError = Store.hostError || null;
       window.__bs.info = Store.info || null;
+      Cloud.start();
     }).catch(function (err) {
       window.__bs.hostError = 'boot: ' + String((err && err.message) || err);
       console.error(err);

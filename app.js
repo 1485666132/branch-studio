@@ -264,6 +264,10 @@
     return !!(n && n.type !== 'note');
   }
 
+  function canLink(from, to) {
+    return !!from && hasInPort(to) && (from.id !== to.id || (from.type === 'choice' && !isSequence(from)));
+  }
+
   function edgeFromPort(nodeId, port, doc = S.doc) {
     return doc.edges.find((e) => e.from === nodeId && e.fromPort === port) || null;
   }
@@ -495,6 +499,7 @@
       version: 1,
       gapRight: validSpacing(raw.gapRight), gapDown: validSpacing(raw.gapDown),
       vertical: raw.vertical === true, elbow: raw.elbow === true,
+      layoutMode: raw.layoutMode === 'tree' ? 'tree' : 'smart',
       title: typeof raw.title === 'string' ? raw.title : '未命名剧本',
       author: typeof raw.author === 'string' ? raw.author : '',
       desc: typeof raw.desc === 'string' ? raw.desc : '',
@@ -550,8 +555,7 @@
       const to = byId[e0.to];
       if (!from || !to) return;
       if (!outPorts(from).some((p) => p.port === e0.fromPort)) return;
-      if (!hasInPort(to)) return;
-      if (from.id === to.id) return;
+      if (!canLink(from, to)) return;
       if (isSequence(from)) {
         if (sequenceOutputs.has(from.id)) return;
         sequenceOutputs.add(from.id);
@@ -577,7 +581,7 @@
       const to = nodeById(e.to);
       if (!from || !to) return false;
       if (!outPorts(from).some((p) => p.port === e.fromPort)) return false;
-      if (!hasInPort(to)) return false;
+      if (!canLink(from, to)) return false;
       return true;
     });
     return before !== S.doc.edges.length;
@@ -983,6 +987,8 @@
       desc: doc.desc || '',
       gapRight: validSpacing(doc.gapRight), gapDown: validSpacing(doc.gapDown),
       vertical: !!doc.vertical, elbow: !!doc.elbow,
+      // 默认居中不写字段，避免旧项目仅因升级而改变同步摘要。
+      ...(doc.layoutMode === 'tree' ? {layoutMode:'tree'} : {}),
       ...(doc.variableGroups?.length ? {variableGroups:doc.variableGroups} : {}),
       ...(doc.chapters?.length ? {chapters:doc.chapters} : {}),
       variables: doc.variables || [],
@@ -1754,7 +1760,7 @@
           return '<li class="opt' + (linked ? '' : ' unlinked') + (n.type==='condition'?' condition-'+p.port:'') + '">' +
             '<span class="opt-idx">' + (i + 1) + '</span>' +
             (option?'<span class="opt-text">'+choiceLabel(option,p.label||'（未命名）')+'</span>':'<span class="opt-text"><span class="condition-outcome">'+esc(p.label)+'</span></span>')+
-            '<span class="port out" data-port="' + esc(p.port) + '" title="从这里拖出连线"></span>' +
+            '<span class="port out" data-port="' + esc(p.port) + '" title="从这里拖出连线' + (option ? '，拖回本节点可让玩家重新选择' : '') + '"></span>' +
             '</li>';
       }).join('') + '</ul>';
     }
@@ -1863,7 +1869,7 @@
     for(const k of el.nodes.querySelectorAll('.chapter-proxy'))cards.set(k.dataset.id,k);
     visibleGraph={nodes,edges,byId:new Map(nodes.map(n=>[n.id,n]))};
     if(compactDirty){
-      const positions=layoutGraph(nodes,edges,el.layoutMode?.value||'smart').positions;
+      const positions=layoutGraph(nodes,edges,S.doc.layoutMode||'smart').positions;
       for(const n of nodes)if(!compactPositions.has(n.id))compactPositions.set(n.id,positions[n.id]);
       compactDirty=false;
     }
@@ -2015,6 +2021,7 @@
     el.nodes.classList.toggle('vertical', !!S.doc.vertical);
     $('#direction').value = S.doc.vertical ? 'down' : 'right';
     $('#connector').value = S.doc.elbow ? 'elbow' : 'curve';
+    el.layoutMode.value = S.doc.layoutMode || 'smart';
     el.nodes.innerHTML = S.doc.nodes.map(n => nodeHTML(n)).join('');
     projectChapters();
     renderChapters();
@@ -2426,7 +2433,8 @@
       const span = p => [Math.min(p.y, y), Math.max(p.y, y)];
       function findRail(p, dir, end, own, reject) {
         const [lo, hi] = span(p);
-        const crossing = boxes.filter(box => overlap(lo - 2, hi + 2, box.y, box.y + box.h));
+        const margin = bundled && mates.length ? BUNDLE_CLEAR : 2;
+        const crossing = boxes.filter(box => overlap(lo - margin, hi + margin, box.y, box.y + box.h));
         const clearance=bundled?BUNDLE_CLEAR:RAIL_CLEAR;
         const card=byId.get(own);
         let x = bundled ? (dir>0?card.x+card.w+clearance:card.x-clearance) : p.x + dir * 12;
@@ -2451,7 +2459,7 @@
         const [lo,hi] = span(m.a);
         const p = {x,y:m.a.y}, q = {x,y};
         return x <= m.a.x+10 || insideBoxes(p,q,boxes.filter(box=>box.id!==m.e.from&&box.id!==m.e.to)) ||
-          !orthoClear([m.a,p,q],m.e) || (reserve && !railFree(x,lo,hi));
+          !orthoClear([m.a,p,q],m.e) || (bundled && insideBoxes(p,q,boxes,BUNDLE_CLEAR)) || (reserve && !railFree(x,lo,hi));
       }));
       if (xA == null) return null;
       const [aLo,aHi] = span(a), [bLo,bHi] = span(b);
@@ -2464,7 +2472,7 @@
       const x1 = Math.min(xA, xB), x2 = Math.max(xA, xB);
       if (reserve && !horizontalFree(y, x1, x2)) return null;
       const points = [a, {x:xA,y:a.y}, {x:xA,y}, {x:xB,y}, {x:xB,y:b.y}, b];
-      if (!orthoClear(points, e) || insideBoxes(points[2], points[3], boxes)) return null;
+      if (!orthoClear(points, e) || insideBoxes(points[2], points[3], boxes, bundled && mates.length ? BUNDLE_CLEAR : 2)) return null;
       const cost = (xA-a.x) + (b.x-xB) + x2-x1 + (aHi-aLo) + (bHi-bLo);
       return { points, cost, y, x1, x2, rails: [{x:xA,y1:aLo,y2:aHi}, {x:xB,y1:bLo,y2:bHi}] };
     }
@@ -2539,17 +2547,36 @@
         points:[a,{x:a.x+12,y:a.y},{x:a.x+12,y},{x:b.x-12,y},{x:b.x-12,y:b.y},b]});
     }
     function routeGroups(list, byTarget = false) {
-      if (!S.doc.elbow) return list.map(r=>[r]);
       const pairs = new Map();
       for (const r of list) {
-        const key = byTarget ? r.e.to : pairKey(r.e);
+        // 曲线模式下自连也要共用回路，其他曲线仍独立布线。
+        const key = !S.doc.elbow && r.e.from !== r.e.to ? r : byTarget ? r.e.to : pairKey(r.e);
         if (!pairs.has(key)) pairs.set(key, []);
         pairs.get(key).push(r);
       }
       return pairs.values();
     }
+    function gridReturn(r, mates) {
+      // 横竖布局已统一坐标。只在返回跨度内找边框，远处的节点不应拉长回路。
+      const left=byId.get(r.e.to).x-BUNDLE_CLEAR, right=byId.get(r.e.from).x+byId.get(r.e.from).w+BUNDLE_CLEAR;
+      const ys=new Set();
+      for(const box of boxes) if(overlap(left-BUNDLE_CLEAR,right+BUNDLE_CLEAR,box.x,box.x+box.w)) {
+        ys.add(box.y-BUNDLE_CLEAR); ys.add(box.y+box.h+BUNDLE_CLEAR);
+      }
+      const exits=[r,...mates].map(m=>m.a.y);
+      const candidates=[...ys].sort((a,b)=>Math.abs(a-r.b.y)-Math.abs(b-r.b.y));
+      let best=null, score=Infinity;
+      for(const y of candidates){
+        const extra= Math.max(0,...exits.map(v=>Math.abs(v-y)))-Math.abs(r.a.y-y);
+        if(Math.abs(r.a.y-y)+Math.abs(r.b.y-y)+Math.abs(r.a.x-r.b.x)+extra>=score)continue;
+        const path=routeToLane(r,y,true,mates,true);
+        if(path && path.cost+extra<score){best=path;score=path.cost+extra;}
+      }
+      return best;
+    }
     function finishGroup([r,...mates], lanes) {
-      let shared = pick(r, lanes, true, mates);
+      const mergedBack = r.back && mates.length && mates.every(m=>m.e.from===r.e.from);
+      let shared = (mergedBack && gridReturn(r,mates)) || pick(r, lanes, true, mates);
       if (!shared && mates.length) {
         const other = lanesFor(r,-1).concat(lanesFor(r,1));
         shared = pick(r, lanes, false, mates) || pick(r, other, true, mates) || pick(r, other, false, mates);
@@ -2574,8 +2601,10 @@
       if(!returnGroups.has(r.e.to))returnGroups.set(r.e.to,[]);
       returnGroups.get(r.e.to).push(r);
     }
-    for (const [targetId, list] of returnGroups) {
-      if (list.length < 3) continue;
+    for (const [targetId, returns] of returnGroups) {
+      // 同一周目从第一条结局回线起就留一格；跨周目仍优先使用两块之间的走廊。
+      const list = returns.length >= 3 ? returns : returns.filter(r => blockFor(r.e.from) === blockFor(targetId));
+      if (!list.length) continue;
       const {b} = list[0];
       const left = Math.min(...boxes.map(box => box.x)) - BUNDLE_CLEAR;
       // 起点前还有别的卡片时，入口从起点附近找，不强行穿过整张图。
@@ -4486,14 +4515,13 @@
     return {write,start,exit,tracked,skipLocal,deleteDialog};
   })();
 
-  const APP_VERSION = '1.2.65';
+  const APP_VERSION = '1.2.66';
   const VERSION_NOTES = [
-    '- 按住 Ctrl 或 Shift 框选节点，右键创建章节。可自定义章名和颜色，移动节点或解散章节。',
-    '- 左侧章节目录可收起，显示每章字数和节点数。双击章名即可定位。',
-    '- 点击「折叠」将整章收为一张可拖动的摘要卡，保留跨章连线。双击摘要卡展开，自动重新排列。',
-    '- 支持单章整理和导出 PNG、SVG 图片。即使章节已折叠，也能导出完整章内剧情。',
-    '- 右下角小地图显示章节颜色、当前视野和搜索结果，点击即可跳转，也可随时收起。',
-    '- 整理后保持当前视野和缩放。点击「整理」右侧的「适应」或按 Ctrl+0 查看全图。'
+    '- 普通选项的出口可以拖回本节点，选中后再次作答。其他选项仍可连接后续剧情。',
+    '- 含自连的选择题在预览中隐藏选项去向，选回本题时提示重新选择。每次选择仍会执行变量操作。',
+    '- 所有选项都连回本节点时，剧情检查会提示缺少通往后续剧情的出口。',
+    '- 调整合并回线的走向，尽量与节点保持一格间距。同一周目的结局回到起点时，从第一条回线起就预留一格。',
+    '- 每个项目单独保存「树形」或「居中」整理方式。切换项目或重启后会恢复该项目上次的选择。'
   ].join('\n');
   const RELEASE_REPO = 'XDL1109/branch-studio';
   const RELEASE_URL = 'https://github.com/' + RELEASE_REPO + '/releases/';
@@ -5065,11 +5093,9 @@
       const tEl = over && over.closest ? over.closest('.node') : null;
       const tId = tEl ? tEl.getAttribute('data-id') : null;
 
-      let ok = false;
-      if (tId && tId !== fromId) {
-        const tNode = nodeById(tId);
-        ok = !!(tNode && hasInPort(tNode) && tNode.type !== 'note');
-      }
+      // 不把出口上的轻微抖动或拖回出口取消误判为改接自身。
+      const ok = tId && canLink(from, nodeById(tId)) &&
+        (tId !== fromId || (!over.closest('.port.out') && Math.hypot(ev.clientX-e.clientX, ev.clientY-e.clientY) >= 10));
       const next = ok ? tId : null;
       if (next !== S.hoverTarget) {
         S.hoverTarget = next;
@@ -5088,10 +5114,9 @@
   }
 
   function connectPorts(fromId, fromPort, toId) {
-    if (fromId === toId) return;
     const from = nodeById(fromId);
     const to = nodeById(toId);
-    if (!from || !to || !hasInPort(to)) return;
+    if (!canLink(from, to) || !outPorts(from).some(p => p.port === fromPort)) return;
 
     // 一个出口只连一个目标：先移除旧连线
     const old = S.doc.edges.filter((e) => e.from === fromId && e.fromPort === fromPort)[0];
@@ -5108,7 +5133,7 @@
     S.selEdgeId = null;
     render();
     commitNow();
-    toast(old ? '已改接到「' + titleOf(to) + '」' : '已连接到「' + titleOf(to) + '」');
+    toast(fromId === toId ? '已连回本节点，选中后可重新选择' : (old ? '已改接到「' + titleOf(to) + '」' : '已连接到「' + titleOf(to) + '」'));
   }
 
   /* ---------------------------- 框选 ---------------------------- */
@@ -5237,7 +5262,8 @@
     if (n?.type !== 'choice' || enabled === isSequence(n)) return;
     const outgoing = S.doc.edges.filter(e => e.from === n.id);
     const first = outgoing[0];
-    const conflict = outgoing.some(e => e.to !== first.to || e.label !== first.label);
+    const retry = outgoing.some(e => e.to === n.id);
+    const conflict = retry || outgoing.some(e => e.to !== first.to || e.label !== first.label);
     function apply() {
       if (nodeById(n.id) !== n) return;
       commitNow();
@@ -5259,7 +5285,8 @@
     }
     if (enabled && conflict) {
       renderInspector();
-      showConfirm('现有出口的目标或标签不同，无法合并。切换后会断开此节点的 ' + outgoing.length + ' 条出线，保留选项与后续节点。需要重新连接共用出口。', '断开并切换', apply);
+      const reason = retry ? '连续选择的共用出口不能连回本节点。' : '现有出口的目标或标签不同，无法合并。';
+      showConfirm(reason + '切换后会断开此节点的 ' + outgoing.length + ' 条出线，保留选项与后续节点。需要重新连接共用出口。', '断开并切换', apply);
     } else apply();
   }
 
@@ -5409,7 +5436,7 @@
       incoming[n.id] = []; outgoing[n.id] = []; undirected[n.id] = [];
     });
     edges.forEach(function (e, i) {
-      if (!byId[e.from] || !byId[e.to] || byId[e.to].type==='start') return;
+      if (e.from === e.to || !byId[e.from] || !byId[e.to] || byId[e.to].type==='start') return;
       const link = { to: e.to, from: e.from, port: e.fromPort, edgeIndex: i };
       outgoing[e.from].push(link); incoming[e.to].push(link);
       undirected[e.from].push(e.to); undirected[e.to].push(e.from);
@@ -5823,7 +5850,7 @@
     const count = nodes.filter(n => n.fixed).length;
     if (count === nodes.length) { toast('所有节点均已固定，无需整理'); return; }
     if (commitTimer) commitNow();
-    mode = mode || el.layoutMode?.value || 'smart';
+    mode = mode || S.doc.layoutMode || 'smart';
     const result=layoutGraph(nodes,edges,mode);
     if(!chapter && visibleGraph.byId){
       compactPositions.clear();
@@ -6324,6 +6351,10 @@
         h += '<div class="pv-choices">';
         const conditions=n.type==='condition'?conditionExpressions(n):[];
         const isCondition=n.type==='condition';
+        const retryChoice = !isCondition && S.doc.edges.some(e => e.from === n.id && e.to === n.id);
+        if (retryChoice && backStack.at(-1)?.id === n.id) {
+          h += '<div class="pv-note" role="status">请再选一次。</div>';
+        }
         const conditionValue=isCondition?conditionNodePass(conditions,values):null;
         if(isCondition){
           const summary=conditions.length?conditionText(conditions):'未设置条件';
@@ -6340,7 +6371,7 @@
             '<span class="pv-choice-label">'+(option?choiceLabel(option,p.label||'继续'):esc(p.label||'继续'))+'</span>'+
 
 
-            '<span class="pv-choice-go">' + (!e?'未连接':!allowed?'条件不满足':!picked?'条件结果未选中':'→ '+esc(titleOf(to))) + '</span>' +
+            '<span class="pv-choice-go">' + (!e?'未连接':!allowed?'条件不满足':!picked?'条件结果未选中':retryChoice?'':'→ '+esc(titleOf(to))) + '</span>' +
             '</button>';
         });
         h += '</div>';
@@ -6359,7 +6390,7 @@
       const to = nodeById(id);
       if (!to) return;
       backStack.push({ id: cur.id, round, trail: trail.slice(), values: {...values} });
-      if (!nextRound) trail.push(titleOf(cur));
+      if (!nextRound && id !== cur.id) trail.push(titleOf(cur));
       round = nextRound;
       applyEffects(effects,values); cur = to;
       if(cur.type==='ending')applyEffects(cur.effects,values);
@@ -6438,6 +6469,9 @@
       const ports = outPorts(n);
       if (!ports.length) return;
       const missing = ports.filter((p) => !outEdgeOf(n, p.port));
+      if (n.type === 'choice' && !missing.length && ports.every(p => outEdgeOf(n,p.port).to === n.id)) {
+        issues.push({level:'warn', text:'「' + titleOf(n) + '」所有选项都连回本节点，至少将一项连到后续剧情', nodeId:n.id});
+      }
       if (missing.length === ports.length) {
         issues.push({ level: 'error', text: '「' + titleOf(n) + '」没有任何后续连线（死路）', nodeId: n.id });
       } else if (missing.length) {
@@ -7446,7 +7480,12 @@
       if (commitTimer) commitNow();
       S.doc.elbow = this.value === 'elbow'; renderEdges(); commitNow();
     };
-    el.btnAuto.addEventListener('click', function () { autoLayout(el.layoutMode ? el.layoutMode.value : 'smart'); });
+    el.layoutMode.onchange = function () {
+      if (commitTimer) commitNow();
+      S.doc.layoutMode = this.value === 'tree' ? 'tree' : 'smart';
+      commitNow();
+    };
+    el.btnAuto.addEventListener('click', function () { autoLayout(); });
     el.btnPreview.addEventListener('click', openPreview);
     el.btnCheck.addEventListener('click', openCheck);
     el.btnExport.addEventListener('click', exportJSON);

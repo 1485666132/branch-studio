@@ -2672,14 +2672,23 @@
     }).join('');
   }
 
-  function variableRow(v, count) {
+  // 变量名汇总整个剧本中已启用的引用；画布仍逐节点区分两种判断。
+  const usageLabels = {none:'未使用', write:'仅修改值', check:'仅用于判断', both:'修改值和判断'};
+  function variableUsage(rows) {
+    const write = rows.some(r => r.kind === 'write');
+    const check = rows.some(r => r.kind === 'option' || r.kind === 'condition');
+    return write ? (check ? 'both' : 'write') : (check ? 'check' : 'none');
+  }
+
+  function variableRow(v, rows = []) {
     const id = esc(v.id), bool = v.type === 'boolean';
+    const count = rows.length, usage = variableUsage(rows);
     const grip = '拖动排序或移到其他分组；方向键 ↑↓ 排序，←→ 换组';
-    return `<div class="var-item${vm.tracking === v.id ? ' is-tracked' : ''}${count ? ' is-used' : ''}" data-vid="${id}">
+    return `<div class="var-item${vm.tracking === v.id ? ' is-tracked' : ''}" data-var-usage="${usage}" data-vid="${id}">
       <button type="button" class="vm-grip" title="${grip}" aria-label="移动${esc(v.name)}，${grip}"></button>
       <div class="var-body">
       <div class="var-row">
-        <input data-var="name" data-vid="${id}" value="${esc(v.name)}" aria-label="变量名称" placeholder="变量名" title="${count ? `已引用 ${count} 处` : '暂无引用'}">
+        <input data-var="name" data-vid="${id}" value="${esc(v.name)}" aria-label="变量名称" placeholder="变量名" title="${usageLabels[usage]} · ${count} 处引用">
         <select data-var="type" data-vid="${id}" aria-label="变量类型"><option value="integer"${bool?'':' selected'}>整数</option><option value="boolean"${bool?' selected':''}>布尔</option></select>
         ${bool ? `<select data-var="initial" data-vid="${id}" aria-label="初始值">${booleanOptions(v.initial)}</select>` : `<input type="number" step="1" data-var="initial" data-vid="${id}" value="${Number(v.initial || 0)}" aria-label="初始值">`}
       </div>
@@ -2717,7 +2726,7 @@
         <div class="vm-line"><button class="vm-fold" data-act="fold-group" aria-expanded="${!closed}" title="${esc(g.name)}"><span>${esc(g.name)}</span><small>${items.length === g.items.length ? items.length : items.length + '/' + g.items.length}</small></button>
           ${g.id ? '<button class="vm-link subtle" data-act="rename-group">改名</button><button class="vm-link subtle" data-act="remove-group" title="解散分组，保留所有变量">解散</button>' : ''}</div>
         ${closed ? '' : `<div class="var-list">${items.length ? '<div class="var-row var-labels"><span>变量名</span><span>类型</span><span>初始值</span></div>' : ''}
-          ${items.map(v => variableRow(v, refs.get(v.id)?.length || 0)).join('')}
+          ${items.map(v => variableRow(v, refs.get(v.id))).join('')}
           <button class="vm-add" data-act="addvar">＋ 新建变量</button></div>`}
       </section>`;
     }).join('');
@@ -2995,9 +3004,10 @@
     const v = S.doc.variables.find(x => x.id === vm.tracking);
     if (!v) return;
     rows ||= variableReferences(v.id).get(v.id) || [];
-    $('.vm-search', section).insertAdjacentHTML('afterend', `<section class="vm-trace${rows.length ? ' is-used' : ''}">
+    const usage = variableUsage(rows);
+    $('.vm-search', section).insertAdjacentHTML('afterend', `<section class="vm-trace" data-var-usage="${usage}">
       <div class="vm-line"><b title="${esc(v.name)}">${esc(v.name || '未命名')}</b><button class="vm-link" data-act="stop-tracking">结束追踪</button></div>
-      <div class="vm-info">${variableType(v)} · 初始值 ${esc(valueText(v.initial))}</div>
+      <div class="vm-info">${variableType(v)} · 初始值 ${esc(valueText(v.initial))} · ${usageLabels[usage]}</div>
       <div class="vm-info">${referenceSummary(rows)}</div>
       <div class="vm-refs">${referenceList(rows)}</div></section>`);
     $('.vm-refs', section).scrollTop = top;
@@ -4219,16 +4229,10 @@
     return {write,start,exit,tracked,skipLocal,deleteDialog};
   })();
 
-  const APP_VERSION = '1.2.62';
+  const APP_VERSION = '1.2.63';
   const VERSION_NOTES = [
-    '- 右侧变量管理器支持新建、改名和解散分组，组内可新建变量并跨组移动。旧剧本的变量显示在「未分组」。',
-    '- 拖动变量卡片即可排序或移入其他分组，已被引用的变量名显示为绿色。',
-    '- 变量名颜色、引用计数和画布高亮只统计当前模式启用的规则，切换选择模式后保留的备用规则不再误标为使用中。',
-    '- 变量支持多行备注，可在管理器顶部按变量名、备注或分组搜索。',
-    '- 管理器与各组可独立折叠，本机按剧本记住折叠状态。条件、效果和连选计分下拉列表按组显示。',
-    '- 新增变量引用追踪，按值修改、选项判断和条件判断列出明细，点击记录即可选中并居中对应节点。',
-    '- 画布用绿、橙、紫三色标记变量用途，同一节点有多种用途时分色显示。追踪标记不进入导出图片。',
-    '- 删除变量或变更已引用变量的类型前，列出受影响的节点和规则，包括结局奖励、连选计分和暂未启用的规则。'
+    '- 变量管理器和引用追踪中的变量名按用途着色：未使用保持默认颜色，仅修改值为蓝色，仅用于判断为黄色，两种用途都有时为绿色。',
+    '- 悬停变量名或打开引用追踪可查看用途说明。只统计当前启用的规则，画布节点的高亮配色不变。'
   ].join('\n');
   const RELEASE_REPO = 'XDL1109/branch-studio';
   const RELEASE_URL = 'https://github.com/' + RELEASE_REPO + '/releases/';
@@ -4399,7 +4403,7 @@
     } finally { updateBusy = false; close.disabled = false; updateControls(); }
   }
   function openHelp() {
-    openModal({title:'使用说明',wide:true,body:'<div class="help-grid"><section><h4>画布操作</h4><ul><li>拖动画布空白处可平移，滚轮缩放。</li><li>拖节点右侧圆点到目标节点即可连线。</li><li>Ctrl 单击或 Ctrl 框选切换选择；Shift 框选追加。</li><li>双击空白处新建场景，双击节点编辑标题。</li><li>鼠标停在画布边缘可自动平移；Esc 取消当前操作。</li></ul></section><section><h4>快捷键</h4><ul class="keys"><li><span>搜索节点</span><kbd>Ctrl F</kbd></li><li><span>搜索结果切换</span><kbd>↑ / ↓</kbd></li><li><span>撤销 / 重做</span><kbd>Ctrl Z / Ctrl Shift Z</kbd></li><li><span>删除选中</span><kbd>Delete</kbd></li><li><span>复制节点</span><kbd>Ctrl D</kbd></li><li><span>全选</span><kbd>Ctrl A</kbd></li><li><span>适应画布</span><kbd>Ctrl 0</kbd></li><li><span>复制 / 粘贴</span><kbd>Ctrl C / Ctrl V</kbd></li></ul><p>按 Ctrl+F 在顶部搜索节点标题、正文、说话人、选项、条件和变量操作。输入后自动选中并居中显示第一个结果；按 ↑ / ↓ 切换时，每个命中节点都会移到画布中央。点 × 或按 Esc 关闭搜索，节点画布保持清晰。</p></section><section><h4>变量与预览</h4><ul><li>在右侧「变量管理器」新建分组，再在组内添加整数或布尔变量。分组不改变作用域。旧变量位于「未分组」。</li><li>变量名变绿表示当前模式有引用。点「追踪引用」查看已启用的绑定，点击记录定位节点。绿、橙、紫分别表示值修改、选项判断、条件判断；按 Esc 结束。停用的绑定在切回对应模式后重新计入。</li><li>解散分组保留变量。删除变量或修改类型会清除相关引用，确认前请核对影响列表。</li><li>选项下方的紫色条件须全部满足。选中后执行右侧操作，进入结局时执行结局操作。通关后可带着当前变量开启下一周目。</li><li>条件节点可配置变量比较，预览按比较结果只开放对应出口。</li><li>每次重新开始预览都会重置到变量初始值。</li></ul></section><section><h4>整理与保存</h4><ul><li>选择整理方式后点「整理」，已固定的节点不会移动。</li><li>「居中」让每层整体居中，按上一层的节点顺序排列各组分支，组内按选项顺序排列。竖向布局从左到右，横向布局从上到下。</li><li>「树形」让每层子节点围绕上一级节点居中展开。横向按每列实际高度、竖向按每行实际宽度收拢短分支。旧项目点「整理」后应用。</li><li>折线会自动调整折点，尽量避开相邻分支。中点附近受阻时，会先在其他位置尝试两折连接，再考虑绕行。同一节点通往同一目标的选项仍可合流。</li><li>合并回线与节点至少相隔一格（24 px）。为减少交叉或重叠，回线可以离节点更远。</li><li>从「新建节点」选择节点类型。项目自动保存，从「项目」导入 JSON，从「导出」选择「导出图」或「导出JSON」。</li><li>横向和竖向层间距最少 3 格（72 px），留空使用默认间距。点击「整理」应用。</li><li>每次启动时检查一次 GitHub 正式版，也可在「设置」中点击「检查更新」。独立版点击「更新」会保存项目、下载并校验安装包。确认 Windows 授权后自动安装、重启并显示更新说明。手动覆盖安装时，安装器会等待同一位置的编辑器保存并退出；若旧版不支持，请手动保存、退出后重试。浏览器版需手动运行安装包。检查或下载失败可重试或打开发布页。不上传剧本。</li><li>导出图支持 SVG 和高分辨率 PNG。</li></ul></section></div>',footer:'<div class="grow"></div><button class="btn" data-close>知道了</button>'});
+    openModal({title:'使用说明',wide:true,body:'<div class="help-grid"><section><h4>画布操作</h4><ul><li>拖动画布空白处可平移，滚轮缩放。</li><li>拖节点右侧圆点到目标节点即可连线。</li><li>Ctrl 单击或 Ctrl 框选切换选择；Shift 框选追加。</li><li>双击空白处新建场景，双击节点编辑标题。</li><li>鼠标停在画布边缘可自动平移；Esc 取消当前操作。</li></ul></section><section><h4>快捷键</h4><ul class="keys"><li><span>搜索节点</span><kbd>Ctrl F</kbd></li><li><span>搜索结果切换</span><kbd>↑ / ↓</kbd></li><li><span>撤销 / 重做</span><kbd>Ctrl Z / Ctrl Shift Z</kbd></li><li><span>删除选中</span><kbd>Delete</kbd></li><li><span>复制节点</span><kbd>Ctrl D</kbd></li><li><span>全选</span><kbd>Ctrl A</kbd></li><li><span>适应画布</span><kbd>Ctrl 0</kbd></li><li><span>复制 / 粘贴</span><kbd>Ctrl C / Ctrl V</kbd></li></ul><p>按 Ctrl+F 在顶部搜索节点标题、正文、说话人、选项、条件和变量操作。输入后自动选中并居中显示第一个结果；按 ↑ / ↓ 切换时，每个命中节点都会移到画布中央。点 × 或按 Esc 关闭搜索，节点画布保持清晰。</p></section><section><h4>变量与预览</h4><ul><li>在右侧「变量管理器」新建分组，再在组内添加整数或布尔变量。分组不改变作用域。旧变量位于「未分组」。</li><li>变量名按当前启用的规则显示：未使用为默认色，仅修改值为蓝色，仅用于判断为黄色，两者都有为绿色。点「追踪引用」查看已启用的绑定，点击记录定位节点。绿、橙、紫分别表示值修改、选项判断、条件判断；按 Esc 结束。停用的绑定在切回对应模式后重新计入。</li><li>解散分组保留变量。删除变量或修改类型会清除相关引用，确认前请核对影响列表。</li><li>选项下方的紫色条件须全部满足。选中后执行右侧操作，进入结局时执行结局操作。通关后可带着当前变量开启下一周目。</li><li>条件节点可配置变量比较，预览按比较结果只开放对应出口。</li><li>每次重新开始预览都会重置到变量初始值。</li></ul></section><section><h4>整理与保存</h4><ul><li>选择整理方式后点「整理」，已固定的节点不会移动。</li><li>「居中」让每层整体居中，按上一层的节点顺序排列各组分支，组内按选项顺序排列。竖向布局从左到右，横向布局从上到下。</li><li>「树形」让每层子节点围绕上一级节点居中展开。横向按每列实际高度、竖向按每行实际宽度收拢短分支。旧项目点「整理」后应用。</li><li>折线会自动调整折点，尽量避开相邻分支。中点附近受阻时，会先在其他位置尝试两折连接，再考虑绕行。同一节点通往同一目标的选项仍可合流。</li><li>合并回线与节点至少相隔一格（24 px）。为减少交叉或重叠，回线可以离节点更远。</li><li>从「新建节点」选择节点类型。项目自动保存，从「项目」导入 JSON，从「导出」选择「导出图」或「导出JSON」。</li><li>横向和竖向层间距最少 3 格（72 px），留空使用默认间距。点击「整理」应用。</li><li>每次启动时检查一次 GitHub 正式版，也可在「设置」中点击「检查更新」。独立版点击「更新」会保存项目、下载并校验安装包。确认 Windows 授权后自动安装、重启并显示更新说明。手动覆盖安装时，安装器会等待同一位置的编辑器保存并退出；若旧版不支持，请手动保存、退出后重试。浏览器版需手动运行安装包。检查或下载失败可重试或打开发布页。不上传剧本。</li><li>导出图支持 SVG 和高分辨率 PNG。</li></ul></section></div>',footer:'<div class="grow"></div><button class="btn" data-close>知道了</button>'});
   }
 
   /* ============================ 渲染 · 状态栏 ============================ */

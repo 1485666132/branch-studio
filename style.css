@@ -558,7 +558,11 @@ input, textarea, select { user-select: text; font-family: inherit; }
 .vm-grip { position:relative; background:none; border:none; border-radius:5px; color:var(--muted); touch-action:none; cursor:grab; padding:0; }
 .vm-grip::before { content:''; display:block; width:10px; height:15px; margin:auto; background:radial-gradient(circle,currentColor 1.2px,transparent 1.4px) center/5px 5px; }
 .vm-grip:hover,.vm-grip:focus-visible { color:var(--accent); background:var(--accent-soft); }
-.var-item.is-used [data-var=name],.vm-trace.is-used > .vm-line b { color:var(--ok); }
+.vars-section [data-var-usage="write"] { --var-name-ink:var(--c-scene); }
+.vars-section [data-var-usage="check"] { --var-name-ink:#ffda55; }
+[data-theme="light"] .vars-section [data-var-usage="check"] { --var-name-ink:#806000; }
+.vars-section [data-var-usage="both"] { --var-name-ink:var(--ok); }
+.var-item [data-var=name],.vm-trace > .vm-line b { color:var(--var-name-ink,var(--text)); }
 .var-row { display:grid; grid-template-columns:minmax(0,1fr) 53px 62px; gap:4px; align-items:center; }
 .var-labels { font-size:10.5px; color:var(--muted); padding:0 8px 0 19px; margin-bottom:-3px; }
 .var-labels span { padding-left:5px; }

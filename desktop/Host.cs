@@ -23,8 +23,8 @@ using Microsoft.Web.WebView2.WinForms;
 [assembly: AssemblyTitle("剧情分支编辑器 · Branch Studio")]
 [assembly: AssemblyProduct("Branch Studio")]
 [assembly: AssemblyCompany("XDL")]
-[assembly: AssemblyVersion("1.2.63.0")]
-[assembly: AssemblyFileVersion("1.2.63.0")]
+[assembly: AssemblyVersion("1.2.65.0")]
+[assembly: AssemblyFileVersion("1.2.65.0")]
 
 namespace BranchStudio
 {

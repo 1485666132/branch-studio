@@ -148,6 +148,7 @@
   }
 
   function updateSearchStatus() {
+    scheduleMap();
     if (!searchState.ref) return;
     const status = searchState.ref.modal.querySelector('#node-search-status');
     if (status) status.textContent = searchState.ids.length ? (searchState.index + 1) + ' / ' + searchState.ids.length + ' 个节点' : '没有匹配的节点';
@@ -169,7 +170,7 @@
     if (!dock) return;
     dock.hidden = false;
     dock.innerHTML = '<span class="search-dock-label">搜索节点</span><input id="node-search-input" type="search" autocomplete="off" placeholder="文本、条件、操作…" aria-label="搜索节点中的所有文本"><span class="node-search-status" id="node-search-status" aria-live="polite">输入内容开始搜索</span><button class="btn icon" id="node-search-prev" title="上一个结果 (↑)">↑</button><button class="btn icon" id="node-search-next" title="下一个结果 (↓)">↓</button><button class="btn icon" id="node-search-close" title="关闭搜索 (Esc)">×</button>';
-    const ref = { modal: dock, close: function () { dock.hidden = true; dock.replaceChildren(); searchState.ref = null; } };
+    const ref = { modal: dock, close: function () { dock.hidden = true; dock.replaceChildren(); searchState.ref = null; scheduleMap(); } };
     searchState.ref = ref;
     const input = ref.modal.querySelector('#node-search-input');
     function refresh() {
@@ -563,6 +564,8 @@
         label: typeof e0.label === 'string' ? e0.label : ''
       });
     });
+    const chapters = cleanChapters(raw.chapters, doc.nodes);
+    if (chapters.length) doc.chapters = chapters;
     return doc;
   }
 
@@ -981,6 +984,7 @@
       gapRight: validSpacing(doc.gapRight), gapDown: validSpacing(doc.gapDown),
       vertical: !!doc.vertical, elbow: !!doc.elbow,
       ...(doc.variableGroups?.length ? {variableGroups:doc.variableGroups} : {}),
+      ...(doc.chapters?.length ? {chapters:doc.chapters} : {}),
       variables: doc.variables || [],
       nodes: doc.nodes,
       edges: doc.edges,
@@ -1440,6 +1444,7 @@
     S.doc={...blankDoc(),nodes:[]}; S.sel=new Set(); S.selEdgeId=null;
     $('#empty-project').hidden=false;
     el.nodes.replaceChildren(); el.edgeLayer.replaceChildren(); el.inspector.replaceChildren();
+    renderChapters(); scheduleMap();
     initHistory(); updateProjectLabel(); updateStatus();
     el.statSave.textContent=''; el.statHint.textContent='请新建项目'; el.statHint.classList.remove('warn');
     el.zoomLabel.textContent='—';
@@ -1758,11 +1763,261 @@
       inPort + head + body + extra + (n.type==='ending'&&!doc.vertical?effectStack(n):'') + outPort + '</div>';
   }
 
+  // 章节只保存成员关系；折叠、侧栏和地图偏好不参与云端内容比较。
+  const chapterColors=['#7797ff','#32c5a2','#ed9570','#b690f7','#dc759e','#e5b343'];
+  const chapterById=id=>S.doc.chapters?.find(c=>c.id===id);
+  const folded=new Set();
+  let visibleGraph={nodes:[],edges:[]};
+  // 紧凑坐标是本机视图，绝不把折叠后的重叠坐标保存到真实剧本。
+  const compactPositions=new Map();
+  let compactDirty=true;
+  function invalidateCompact(){compactDirty=true;compactPositions.clear();}
+  function cleanChapters(raw,nodes) {
+    const free=new Set(nodes.map(n=>n.id)), used=new Set(), result=[];
+    for(const c of Array.isArray(raw)?raw:[]) {
+      if(!Array.isArray(c?.nodeIds)) continue;
+      const nodeIds=c.nodeIds.filter(id=>free.delete(id));
+      if(!nodeIds.length) continue;
+      const id=typeof c.id==='string' && c.id && !used.has(c.id)?c.id:uid('ch');
+      used.add(id);
+      const name=typeof c.name==='string' && c.name.trim() || `第 ${result.length+1} 章`;
+      const color=typeof c.color==='string' && /^#[a-f\d]{6}$/i.test(c.color)?c.color:chapterColors[result.length%chapterColors.length];
+      result.push({id,name,color,nodeIds});
+    }
+    return result;
+  }
+  function loadChapterView(){
+    invalidateCompact();
+    folded.clear();
+    try { for(const id of JSON.parse(localStorage.getItem('bs.fold.'+PROJ.id)||'[]')) folded.add(id); } catch {}
+    try {
+      const saved=JSON.parse(localStorage.getItem('bs.compact.'+PROJ.id));
+      if(saved?.fold===JSON.stringify([...folded]))for(const [id,p] of saved.positions)
+        if(Number.isFinite(p.x)&&Number.isFinite(p.y))compactPositions.set(id,p);
+    } catch {}
+  }
+  function saveCompact(){
+    rememberAppearance('bs.compact.'+PROJ.id,JSON.stringify({fold:JSON.stringify([...folded]),positions:[...compactPositions]}));
+  }
+  function saveFolds(){invalidateCompact();rememberAppearance('bs.fold.'+PROJ.id,JSON.stringify([...folded]));saveCompact();}
+  function revealChapter(id){
+    const c=S.doc.chapters?.find(c=>folded.has(c.id)&&c.nodeIds.includes(id));
+    if(!c) return false;
+    folded.delete(c.id);saveFolds();return true;
+  }
+  function chapterGraph(c){
+    const ids=new Set(c.nodeIds);
+    return {nodes:S.doc.nodes.filter(n=>ids.has(n.id)),edges:S.doc.edges.filter(e=>ids.has(e.from)&&ids.has(e.to))};
+  }
+  function locateChapter(id){
+    const c=chapterById(id); if(!c)return;
+    const proxy=visibleGraph.nodes.find(n=>n.proxyBox && n.chapter===id);
+    if(proxy) return fitArea(proxy.proxyBox);
+    const ids=new Set(c.nodeIds),nodes=visibleGraph.nodes.filter(n=>ids.has(n.id));
+    fitArea(boundsOf(nodes,edgeRoutes(nodes,visibleGraph.edges.filter(e=>ids.has(e.from)&&ids.has(e.to)))));
+  }
+  function toggleChapter(id){
+    const c=chapterById(id);if(!c)return;
+    const opening=folded.delete(id);
+    if(!opening){
+      folded.add(id);c.nodeIds.forEach(n=>S.sel.delete(n));S.selEdgeId=null;
+    }
+    saveFolds();render();
+    if(opening && visibleGraph===S.doc)autoLayout();
+  }
+  function projectChapters(){
+    visibleGraph=S.doc;
+    if(!S.doc.chapters?.length)return;
+    const cards=new Map(Array.from(el.nodes.children,k=>[k.dataset.id,k]));
+    const hidden=new Map(), proxies=[];
+    for(const c of S.doc.chapters){
+      for(const id of c.nodeIds){
+        const card=cards.get(id);
+        card.style.setProperty('--chapter-color',c.color);card.classList.add('chapter-member');
+        card.title=c.name;
+        if(folded.has(c.id)){card.classList.add('chapter-hidden');card.inert=true;hidden.set(id,c);}
+      }
+    }
+    if(!hidden.size)return;
+    const nodes=S.doc.nodes.filter(n=>!hidden.has(n.id)).map(n=>({...n}));
+    const alias=new Map();
+    for(const c of S.doc.chapters){
+      if(!folded.has(c.id))continue;
+      const anchor=cards.get(c.nodeIds[0]);
+      const b={x:anchor.offsetLeft,y:anchor.offsetTop,w:176,h:76};
+      let id='chapter:'+c.id;while(cards.has(id))id=':'+id;
+      alias.set(c,id);
+      nodes.push({id,chapter:c.id,type:c.nodeIds.some(k=>cards.get(k).dataset.type==='start')?'start':'scene',x:b.x,y:b.y,proxyBox:b});
+      proxies.push(`<div class="chapter-proxy" data-chapter="${esc(c.id)}" data-id="${esc(id)}" style="left:${b.x}px;top:${b.y}px;width:${b.w}px;height:${b.h}px;--chapter-color:${c.color}" title="${esc(c.name)} · 拖动移动，双击展开"><span class="port in"></span><b>${esc(c.name)}</b><small>${c.nodeIds.length} 节点 · 拖动 / 双击展开</small><span class="port out" data-port="out"></span></div>`);
+    }
+    el.nodes.insertAdjacentHTML('beforeend',proxies.join(''));
+    const edges=[];
+    for(const e of S.doc.edges){
+      const from=alias.get(hidden.get(e.from)),to=alias.get(hidden.get(e.to));
+      if(from && from===to)continue;
+      edges.push(from||to?{...e,from:from||e.from,to:to||e.to,fromPort:from?'out':e.fromPort}:e);
+    }
+    const order=new Map();
+    S.doc.nodes.forEach((n,i)=>{const id=alias.get(hidden.get(n.id))||n.id;if(!order.has(id))order.set(id,i);});
+    nodes.sort((a,b)=>order.get(a.id)-order.get(b.id));
+    for(const k of el.nodes.querySelectorAll('.chapter-proxy'))cards.set(k.dataset.id,k);
+    visibleGraph={nodes,edges,byId:new Map(nodes.map(n=>[n.id,n]))};
+    if(compactDirty){
+      const positions=layoutGraph(nodes,edges,el.layoutMode?.value||'smart').positions;
+      for(const n of nodes)if(!compactPositions.has(n.id))compactPositions.set(n.id,positions[n.id]);
+      compactDirty=false;
+    }
+    for(const n of nodes){
+      const p=n.fixed?n:compactPositions.get(n.id)||n;
+      putVisible(n,cards.get(n.id),p);
+    }
+  }
+  function putVisible(n,card,p){
+    n.x=p.x;n.y=p.y;
+    if(n.proxyBox)Object.assign(n.proxyBox,{x:n.x,y:n.y});
+    card.style.left=n.x+'px';card.style.top=n.y+'px';
+    compactPositions.set(n.id,{x:n.x,y:n.y});
+  }
+  function dragChapter(card,e){
+    const n=visibleGraph.byId.get(card.dataset.id),start=screenToWorld(e.clientX,e.clientY),base={x:n.x,y:n.y};
+    e.preventDefault();
+    beginDrag(e,(ev,r)=>{
+      const pt=screenToWorld(ev.clientX,ev.clientY,r),step=S.snap!==false&&!ev.altKey?GRID:1;
+      const snap=v=>Math.round(v/step)*step;
+      putVisible(n,card,{x:snap(base.x+pt.x-start.x),y:snap(base.y+pt.y-start.y)});
+      card.classList.add('dragging');scheduleEdges();
+    },(cancelled,moved)=>{
+      card.classList.remove('dragging');if(!moved)return;
+      if(cancelled)putVisible(n,card,base);else saveCompact();
+      renderEdges();
+    },{autoPan:true});
+  }
+
+  function changeChapter(fn){
+    commitNow();fn();render();commitNow();
+  }
+  function moveMembers(target,ids){
+    const selected=new Set(ids);
+    for(const c of S.doc.chapters||[])c.nodeIds=c.nodeIds.filter(id=>!selected.has(id));
+    if(target){target.nodeIds.push(...ids);if(folded.delete(target.id))saveFolds();}
+  }
+  function editChapter(c){
+    const doc=S.doc, ids=selectedNodes().map(n=>n.id),i=doc.chapters?.length||0;
+    if(!c && !ids.length)return toast('先按住 Ctrl 或 Shift 框选节点');
+    const ref=openModal({title:c?'编辑章节':'创建章节',body:`<form id="ch-form"><label>章节名称<input id="ch-name" required maxlength="80" value="${esc(c?.name||`第 ${i+1} 章`)}"></label><label>章节颜色<input type="color" id="ch-color" value="${c?.color||chapterColors[i%chapterColors.length]}"></label><p>${c?'解散只移除分组，保留所有节点和连线。':`选中 ${ids.length} 个节点。已有分组的节点将移入新章，空章节自动移除。`}</p></form>`,footer:`${c?'<button class="btn" id="ch-remove">解散章节</button>':''}<div class="grow"></div><button class="btn" data-close>取消</button><button class="btn accent" form="ch-form">${c?'保存':'创建'}</button>`});
+    const input=$('#ch-name');input.select();
+    $('#ch-form').onsubmit=e=>{
+      e.preventDefault();const name=input.value.trim(),color=$('#ch-color').value;
+      if(!name){input.focus();return toast('请填写章节名称');}
+      if(doc!==S.doc)return ref.close();
+      ref.close();setShelf(true);
+      changeChapter(()=>{
+        if(c)Object.assign(c,{name,color});
+        else {const target={id:uid('ch'),name,color,nodeIds:[]};(doc.chapters??=[]).push(target);moveMembers(target,ids);}
+      });
+    };
+    if(c)$('#ch-remove').onclick=()=>{ref.close();showConfirm(`解散「${c.name}」？节点和连线都会保留。`,'解散',()=>{
+      if(S.doc===doc)changeChapter(()=>{doc.chapters=doc.chapters.filter(k=>k.id!==c.id);folded.delete(c.id);saveFolds();});
+    });};
+  }
+  function assignChapter(){
+    const doc=S.doc,ids=selectedNodes().map(n=>n.id);
+    const ref=openModal({title:`移动 ${ids.length} 个节点`,body:`<label class="palette-row">目标章节<select id="ch-dest">${doc.chapters.map(c=>`<option value="${esc(c.id)}">${esc(c.name)}</option>`).join('')}<option value="">移出章节</option></select></label><p>移动后没有节点的章节将自动移除。</p>`,footer:'<button class="btn" data-close>取消</button><button class="btn accent" id="ch-move">移动</button>'});
+    $('#ch-move').onclick=()=>{const id=$('#ch-dest').value;ref.close();if(S.doc===doc)changeChapter(()=>moveMembers(chapterById(id),ids));};
+  }
+  function setShelf(open){
+    const width=el.canvas.clientWidth;
+    $('#chapter-shelf').classList.toggle('compact',!open);
+    $('#ch-toggle').textContent=open?'‹ 收起':'章节 ›';
+    $('#ch-toggle').title=open?'收起章节目录':'打开章节目录';
+    $('#ch-toggle').setAttribute('aria-expanded',String(open));
+    rememberAppearance('bs.shelf',open?'open':'closed');
+    S.view.x+=(el.canvas.clientWidth-width)/2;applyView();
+  }
+  function bindChapters(){
+    el.canvas.insertAdjacentHTML('beforebegin','<aside id="chapter-shelf" aria-label="章节目录"><header><strong>章节目录</strong><button id="ch-toggle" title="收起或打开目录"></button></header><div id="ch-list"></div><button id="ch-new">＋ 创建章节</button></aside>');
+    const shelf=$('#chapter-shelf');
+    setShelf(preference('bs.shelf',innerWidth<1180?['closed','open']:['open','closed'])==='open');
+    $('#ch-toggle').onclick=()=>setShelf(shelf.classList.contains('compact'));
+    $('#ch-new').onclick=()=>editChapter();
+    shelf.onclick=e=>{
+      const b=e.target.closest('[data-ch]');if(!b)return;
+      const id=b.closest('section').dataset.id;
+      if(b.dataset.ch==='fold')toggleChapter(id);
+      if(b.dataset.ch==='edit')editChapter(chapterById(id));
+      if(b.dataset.ch==='arrange')autoLayout(null,chapterById(id));
+      if(b.dataset.ch==='export')openImageExport(chapterById(id));
+      if(b.dataset.ch==='go' && (!e.detail||e.detail===2))locateChapter(id);
+    };
+  }
+  function renderChapters(){
+    const list=$('#ch-list');if(!list)return;
+    const chapters=S.doc.chapters||[], byId=new Map(S.doc.nodes.map(n=>[n.id,n]));
+    list.innerHTML=chapters.map(c=>{
+      let count=0;
+      for(const id of c.nodeIds){
+        const n=byId.get(id);
+        for(const text of [n.text,...(n.type==='choice'?n.options.map(o=>o.text):[])])count+=Array.from((text||'').replace(/\s/g,'')).length;
+      }
+      const closed=folded.has(c.id);
+      return `<section data-id="${esc(c.id)}" style="--chapter-color:${c.color}" class="${c.nodeIds.some(id=>S.sel.has(id))?'current':''}"><div><button data-ch="go" title="双击定位 · ${esc(c.name)}"><b>${esc(c.name)}</b><small title="正文与选项，不含空白">${count} 字 · ${c.nodeIds.length} 节点</small></button><button data-ch="fold" aria-expanded="${!closed}" title="${closed?'展开':'折叠'}章节">${closed?'＋ 展开':'− 折叠'}</button></div><footer><button data-ch="edit">编辑</button><button data-ch="arrange">整理</button><button data-ch="export">导出图</button></footer></section>`;
+    }).join('')||'<p>按住 Ctrl 或 Shift 框选节点，右键创建章节。</p>';
+    $('#ch-new').textContent=S.sel.size?`＋ 创建章节 (${S.sel.size})`:'＋ 创建章节';
+  }
+
+  let mapFrame=0, mapView=null, mapRoutes=[];
+  function scheduleMap(){
+    if(!mapFrame)mapFrame=requestAnimationFrame(drawMap);
+  }
+  function bindMap(){
+    el.canvas.insertAdjacentHTML('beforeend','<aside id="mini-map"><button id="map-switch"></button><canvas width="400" height="244" title="点击跳转 · 黄色标记为搜索结果"></canvas></aside>');
+    const panel=$('#mini-map'), map=$('canvas',panel),button=$('#map-switch');
+    for(const type of ['pointerdown','dblclick','contextmenu','wheel'])panel.addEventListener(type,e=>e.stopPropagation());
+    function show(open){map.hidden=!open;button.textContent=open?'小地图  −':'小地图  ＋';button.setAttribute('aria-expanded',String(open));scheduleMap();}
+    show(preference('bs.map',['on','off'])==='on');
+    button.onclick=()=>{show(map.hidden);rememberAppearance('bs.map',map.hidden?'off':'on');};
+    map.onclick=e=>{
+      if(!mapView)return;
+      const {k,x,y}=mapView,r=map.getBoundingClientRect();
+      S.view.x=el.canvas.clientWidth/2-((e.clientX-r.left)*400/r.width-x)*S.view.scale/k;
+      S.view.y=el.canvas.clientHeight/2-((e.clientY-r.top)*244/r.height-y)*S.view.scale/k;
+      applyView();
+    };
+    new ResizeObserver(scheduleMap).observe(el.canvas);
+  }
+  function drawMap(){
+    mapFrame=0;
+    const m=$('#mini-map canvas');if(!m||m.hidden||!PROJ.id)return;
+    const ctx=m.getContext('2d'),v=S.view;
+    ctx.clearRect(0,0,400,244);
+    const vx=-v.x/v.scale,vy=-v.y/v.scale,vw=el.canvas.clientWidth/v.scale,vh=el.canvas.clientHeight/v.scale;
+    let l=vx,t=vy,r=l+vw,b=t+vh;
+    const marks=new Set(searchState.ref?searchState.ids:[]),points=[];
+    for(const card of el.nodes.children){
+      if(card.classList.contains('chapter-hidden'))continue;
+      const x=card.offsetLeft,y=card.offsetTop,w=card.offsetWidth,h=card.offsetHeight;
+      l=Math.min(l,x);t=Math.min(t,y);r=Math.max(r,x+w);b=Math.max(b,y+h);
+      const match=card.dataset.chapter?chapterById(card.dataset.chapter)?.nodeIds.some(id=>marks.has(id)):marks.has(card.dataset.id);
+      points.push({x,y,w,h,match,color:card.style.getPropertyValue('--chapter-color')||'#8394ae'});
+    }
+    for(const route of mapRoutes)for(const p of route.points){l=Math.min(l,p.x);r=Math.max(r,p.x);t=Math.min(t,p.y);b=Math.max(b,p.y);}
+    const k=Math.min(376/Math.max(1,r-l),220/Math.max(1,b-t)),x=200-(r+l)*k/2,y=122-(b+t)*k/2;
+    mapView={k,x,y};ctx.save();ctx.translate(x,y);ctx.scale(k,k);
+    ctx.strokeStyle='#869abd99';ctx.lineWidth=1.6/k;
+    for(const route of mapRoutes)ctx.stroke(new Path2D(route.d));
+    for(const p of points){ctx.fillStyle=p.color;ctx.fillRect(p.x,p.y,Math.max(4/k,p.w),Math.max(4/k,p.h));}
+    ctx.fillStyle='#649cff1a';ctx.fillRect(vx,vy,vw,vh);ctx.strokeStyle='#669fff';ctx.lineWidth=3/k;ctx.strokeRect(vx,vy,vw,vh);
+    for(const p of points)if(p.match){ctx.beginPath();ctx.arc(p.x+p.w/2,p.y+p.h/2,7/k,0,Math.PI*2);ctx.fillStyle='#ffdb49';ctx.fill();ctx.strokeStyle='#624715';ctx.lineWidth=2/k;ctx.stroke();}
+    ctx.restore();
+  }
+
   function renderNodes() {
     el.nodes.classList.toggle('vertical', !!S.doc.vertical);
     $('#direction').value = S.doc.vertical ? 'down' : 'right';
     $('#connector').value = S.doc.elbow ? 'elbow' : 'curve';
     el.nodes.innerHTML = S.doc.nodes.map(n => nodeHTML(n)).join('');
+    projectChapters();
+    renderChapters();
     syncVariableView();
     if (vm.tracking || !$('#vm-legend').hidden) updateVariableMarks();
   }
@@ -1878,7 +2133,7 @@
   }
 
   function portPos(nodeId, port) {
-    const n = nodeById(nodeId), card = nodeEl(nodeId);
+    const n = visibleGraph.byId?.get(nodeId)||nodeById(nodeId), card = nodeEl(nodeId);
     if (!n || !card) return null;
     const pe = Array.from(card.querySelectorAll('.port.out')).find(p => p.dataset.port === port);
     return pe ? portCenter(n, card, pe) : null;
@@ -2418,8 +2673,8 @@
     return routes;
   }
 
-  function edgeRoutes() {
-    const nodes = new Map(S.doc.nodes.map(n => [n.id, n]));
+  function edgeRoutes(graphNodes = visibleGraph.nodes, graphEdges = visibleGraph.edges) {
+    const nodes = new Map(graphNodes.map(n => [n.id, n]));
     const boxes = [], ports = new Map(), links = [];
     for (const card of el.nodes.children) {
       const n = nodes.get(card.dataset.id);
@@ -2433,7 +2688,7 @@
       }
       ports.set(n.id, ends);
     }
-    for (const e of S.doc.edges) {
+    for (const e of graphEdges) {
       const from = ports.get(e.from), to = ports.get(e.to);
       const a = from && from.out.get(e.fromPort), b = to && to.input;
       if (a && b) links.push({ e, a, b });
@@ -2475,6 +2730,7 @@
     if (!el.edgeLayer) return;
     const parts = [];
     const routeList = edgeRoutes();
+    mapRoutes=routeList;
     for (const { e, d, mid: m, back, label } of routeList) {
       const routedD = d;
       const isSel = S.selEdgeId === e.id;
@@ -2486,6 +2742,7 @@
       parts.push('<path class="edge-hit" data-edge="' + esc(e.id) + '" d="' + routedD + '"></path>');
     }
     el.edgeLayer.innerHTML = parts.join('');
+    scheduleMap();
   }
 
   let edgeRaf = 0;
@@ -4229,10 +4486,14 @@
     return {write,start,exit,tracked,skipLocal,deleteDialog};
   })();
 
-  const APP_VERSION = '1.2.63';
+  const APP_VERSION = '1.2.65';
   const VERSION_NOTES = [
-    '- 变量管理器和引用追踪中的变量名按用途着色：未使用保持默认颜色，仅修改值为蓝色，仅用于判断为黄色，两种用途都有时为绿色。',
-    '- 悬停变量名或打开引用追踪可查看用途说明。只统计当前启用的规则，画布节点的高亮配色不变。'
+    '- 按住 Ctrl 或 Shift 框选节点，右键创建章节。可自定义章名和颜色，移动节点或解散章节。',
+    '- 左侧章节目录可收起，显示每章字数和节点数。双击章名即可定位。',
+    '- 点击「折叠」将整章收为一张可拖动的摘要卡，保留跨章连线。双击摘要卡展开，自动重新排列。',
+    '- 支持单章整理和导出 PNG、SVG 图片。即使章节已折叠，也能导出完整章内剧情。',
+    '- 右下角小地图显示章节颜色、当前视野和搜索结果，点击即可跳转，也可随时收起。',
+    '- 整理后保持当前视野和缩放。点击「整理」右侧的「适应」或按 Ctrl+0 查看全图。'
   ].join('\n');
   const RELEASE_REPO = 'XDL1109/branch-studio';
   const RELEASE_URL = 'https://github.com/' + RELEASE_REPO + '/releases/';
@@ -4432,6 +4693,10 @@
 
   function render() {
     pruneEdges();
+    if (S.doc.chapters) {
+      S.doc.chapters = cleanChapters(S.doc.chapters,S.doc.nodes);
+      if (!S.doc.chapters.length) delete S.doc.chapters;
+    }
     renderNodes();
     renderEdges();
     renderInspector();
@@ -4441,6 +4706,7 @@
   /* ============================ 视图（平移 / 缩放） ============================ */
 
   function applyView() {
+    scheduleMap();
     const v = S.view;
     el.world.style.transform = 'translate(' + v.x + 'px,' + v.y + 'px) scale(' + v.scale + ')';
     el.canvas.style.backgroundSize =
@@ -4477,6 +4743,7 @@
   }
 
   function nodeBox(n) {
+    if (n.proxyBox) return n.proxyBox;
     const ne = nodeEl(n.id);
     const w = ne ? ne.offsetWidth : adaptiveWidth(n);
     const h = ne ? ne.offsetHeight : 110;
@@ -4509,9 +4776,12 @@
   }
 
   function fitView() {
+    fitArea(boundsOf(visibleGraph.nodes, edgeRoutes()));
+  }
+
+  function fitArea(b) {
     const cw = el.canvas.clientWidth;
     const ch = el.canvas.clientHeight;
-    const b = boundsOf(S.doc.nodes, edgeRoutes());
     const pad = 70;
     const sc = clamp(Math.min((cw - pad * 2) / b.w, (ch - pad * 2) / b.h), 0.15, 1.25);
     S.view.scale = sc;
@@ -4522,7 +4792,8 @@
   }
 
   function centerOn(nodeId) {
-    const n = nodeById(nodeId);
+    if (revealChapter(nodeId)) render();
+    const n = visibleGraph.byId?.get(nodeId)||nodeById(nodeId);
     if (!n) return;
     const box = nodeBox(n);
     const cw = el.canvas.clientWidth;
@@ -4634,6 +4905,7 @@
   }
 
   function selectNode(id, additive) {
+    revealChapter(id);
     if (additive) {
       if (S.sel.has(id)) S.sel.delete(id);
       else S.sel.add(id);
@@ -4658,6 +4930,8 @@
 
   function onPointerDown(e) {
     if (activeDrag || e.button === 2) return;
+    const proxy=e.target.closest('.chapter-proxy');
+    if(proxy && e.button===0 && !S.spaceDown)return dragChapter(proxy,e);
 
     const portEl = e.target.closest ? e.target.closest('.port') : null;
     const nodeElm = e.target.closest ? e.target.closest('.node') : null;
@@ -4716,12 +4990,13 @@
     }
 
     const start = screenToWorld(e.clientX, e.clientY);
-    const base = { x: node.x, y: node.y };
+    const base = visibleGraph.byId?.get(id)||node;
+    const snapOrigin={x:base.x,y:base.y};
     const origin = new Map();
     const draggedIds = e.ctrlKey || e.metaKey ? [id] : Array.from(S.sel);
     draggedIds.forEach((nid) => {
       const n = nodeById(nid);
-      if (n) origin.set(nid, { x: n.x, y: n.y });
+      if (n) origin.set(nid, { x: n.x, y: n.y, visible:compactPositions.get(nid) });
     });
 
     const moving = [];
@@ -4733,8 +5008,8 @@
       let dy = p.y - start.y;
 
       if (S.snap !== false && !ev.altKey) {
-        dx = Math.round((base.x + dx) / GRID) * GRID - base.x;
-        dy = Math.round((base.y + dy) / GRID) * GRID - base.y;
+        dx = Math.round((snapOrigin.x + dx) / GRID) * GRID - snapOrigin.x;
+        dy = Math.round((snapOrigin.y + dy) / GRID) * GRID - snapOrigin.y;
       }
 
       origin.forEach(function (o, nid) {
@@ -4743,7 +5018,9 @@
         n.x = Math.round(o.x + dx);
         n.y = Math.round(o.y + dy);
         const ne = nodeEl(nid);
-        if (ne) {
+        if(ne && visibleGraph.byId && o.visible){
+          putVisible(visibleGraph.byId.get(nid),ne,{x:o.visible.x+n.x-o.x,y:o.visible.y+n.y-o.y});
+        }else if (ne) {
           ne.style.left = n.x + 'px';
           ne.style.top = n.y + 'px';
         }
@@ -4755,9 +5032,11 @@
         origin.forEach((p, nid) => {
           const n = nodeById(nid);
           if (n) { n.x = p.x; n.y = p.y; }
+          if(p.visible)compactPositions.set(nid,p.visible);
         });
         render();
       } else if (moved) {
+        if(visibleGraph.byId)saveCompact();
         commitNow();
         renderInspector();
       }
@@ -4859,6 +5138,7 @@
       if (cancelled || !rect) return;
       const picked = new Set(S.sel);
       for (const card of el.nodes.children) {
+        if (!card.matches('.node:not(.chapter-hidden)')) continue;
         const l = card.offsetLeft, t = card.offsetTop;
         if (l < rect.x2 && l + card.offsetWidth > rect.x1 && t < rect.y2 && t + card.offsetHeight > rect.y1) {
           const id = card.dataset.id;
@@ -5523,13 +5803,7 @@
     }
   }
 
-  function autoLayout(mode) {
-    const nodes = S.doc.nodes;
-    if (!nodes.length) return;
-    const count = nodes.filter(n => n.fixed).length;
-    if (count === nodes.length) { toast('所有节点均已固定，无需整理'); return; }
-    if (commitTimer) commitNow();
-    mode = mode || (el.layoutMode && el.layoutMode.value) || 'smart';
+  function layoutGraph(nodes,edges,mode) {
     const sizes = Object.create(null);
     nodes.forEach((n) => { sizes[n.id] = nodeBox(n); });
     const down = S.doc.vertical;
@@ -5539,16 +5813,51 @@
       const {w,h} = sizes[n.id];
       sizes[n.id] = {w:h,h:w}; depth = Math.max(depth,h);
     }
-    const result = computeLayoutPositions(input, S.doc.edges, sizes, mode, depth, down?S.doc.gapDown:S.doc.gapRight);
+    const result = computeLayoutPositions(input, edges, sizes, mode, depth, down?S.doc.gapDown:S.doc.gapRight);
     if (down) for (const p of Object.values(result.positions)) [p.x,p.y]=[p.y,p.x];
+    return result;
+  }
+  function autoLayout(mode,chapter) {
+    const {nodes,edges} = chapter?chapterGraph(chapter):visibleGraph;
+    if (!nodes.length) return;
+    const count = nodes.filter(n => n.fixed).length;
+    if (count === nodes.length) { toast('所有节点均已固定，无需整理'); return; }
+    if (commitTimer) commitNow();
+    mode = mode || el.layoutMode?.value || 'smart';
+    const result=layoutGraph(nodes,edges,mode);
+    if(!chapter && visibleGraph.byId){
+      compactPositions.clear();
+      for(const n of nodes)compactPositions.set(n.id,result.positions[n.id]);
+      saveCompact();render();commitNow();return toast('已按折叠后的布局整理');
+    }
+    if(chapter){
+      const ps=result.positions, members=new Set(chapter.nodeIds);
+      const outside=S.doc.nodes.filter(n=>!members.has(n.id)).map(nodeBox);
+      const anchor=boundsOf(nodes), dx=count?0:anchor.x-Math.min(...nodes.map(n=>ps[n.id].x)),dy=count?0:anchor.y-Math.min(...nodes.map(n=>ps[n.id].y));
+      const free=nodes.filter(n=>!n.fixed);
+      // 整章平移避开外部卡片，保留章节内部的相对布局和固定点。
+      let shift=0;const forbidden=[];
+      for(const n of free){
+        const p=ps[n.id],{w,h}=nodeBox(n);p.x+=dx;p.y+=dy;
+        for(const a of outside)if(p.x<a.x+a.w+16 && p.x+w+16>a.x)forbidden.push([a.y-p.y-h-16,a.y+a.h+16-p.y]);
+      }
+      for(const [lo,hi] of forbidden.sort((a,b)=>a[0]-b[0]))if(shift>lo && shift<hi)shift=hi;
+      if(count && shift)return toast('固定节点附近空间不足，请移开相邻章节或取消固定');
+      for(const n of free)ps[n.id].y+=shift;
+    }
     nodes.forEach(function (n) {
       const p = result.positions[n.id];
       if (p && !n.fixed) { n.x = p.x; n.y = p.y; }
     });
-    render();
-    commitNow();
-    // 有固定节点时也保留视口，避免固定卡片在屏幕上跟着自动缩放跳动。
-    if (!count) fitView();
+    if(chapter && folded.delete(chapter.id))saveFolds();
+    else if(chapter && visibleGraph.byId){
+      const first=nodes[0],old=visibleGraph.byId.get(first.id);
+      const dx=old.x-first.x,dy=old.y-first.y;
+      for(const n of nodes)compactPositions.set(n.id,{x:n.x+dx,y:n.y+dy});
+      saveCompact();
+    }
+    render();commitNow();
+    if(chapter)return toast('已整理「'+chapter.name+'」');
     const modeName = mode === 'tree' ? '树形' : '居中';
     if (count) { toast('已按' + modeName + '整理，保留 ' + count + ' 个固定节点。点「适应」查看全图'); return; }
     const extra = (result.components > 1 ? '，分开摆放 ' + result.components + ' 个剧情块' : '') + (result.isolated ? '，' + result.isolated + ' 个未连接节点移到单独区域' : '');
@@ -5790,6 +6099,11 @@
     const menu = document.createElement('div');
     menu.className = 'ctx-menu';
     let html = '';
+    if (S.sel.size) {
+      html += `<button data-cmd="chapter">创建章节 · ${S.sel.size} 个节点</button>`;
+      if (S.doc.chapters?.length) html += '<button data-cmd="assign">移动到章节…</button>';
+      html += '<div class="sep"></div>';
+    }
     const SQCLS = { start: 's-start', scene: 's-scene', choice: 's-choice', condition: 's-cond', ending: 's-end', note: 's-note' };
     ['start', 'scene', 'choice', 'condition', 'ending', 'note'].forEach(function (k) {
       html += '<button data-type="' + k + '"><span class="sq ' + SQCLS[k] + '"></span>新建' + TYPES[k].label + '</button>';
@@ -5808,6 +6122,8 @@
       const type = b.getAttribute('data-type');
       const cmd = b.getAttribute('data-cmd');
       closeContextMenu();
+      if (cmd === 'chapter') return editChapter();
+      if (cmd === 'assign') return assignChapter();
       if (type) {
         addNodeAt(type, world.x - NODE_W / 2, world.y - 20);
       } else if (cmd === 'paste') {
@@ -6256,21 +6572,21 @@
     }
   }
 
-  function imageScene() {
-    const nodes = S.doc.nodes.filter((n) => nodeEl(n.id));
+  function imageScene(chapter) {
+    const {nodes,edges}=chapter?chapterGraph(chapter):S.doc;
     if (!nodes.length) return null;
     const viewScale = S.view.scale || 1;
     const family = getComputedStyle(document.body).fontFamily || 'sans-serif';
     const measure = document.createElement('canvas').getContext('2d');
     const PAD = 56;
-    const routes = edgeRoutes();
+    const routes = edgeRoutes(nodes,edges);
     const box = boundsOf(nodes, routes);
-    const title = S.doc.title || '未命名剧本';
+    const title = (S.doc.title || '未命名剧本')+(chapter?' · '+chapter.name:'');
     const sub = nodes.length + ' 个节点 · ' + routes.length + ' 条连线 · Branch Studio 导出';
     measure.font = '600 21px ' + family;
     const titleWidth = measure.measureText(title).width;
     measure.font = '400 11.5px ' + family;
-    const desc = (S.doc.desc || '').trim();
+    const desc = chapter?'':(S.doc.desc || '').trim();
     const descOffset = titleWidth + 24;
     const contentW = Math.max(box.w, titleWidth, measure.measureText(sub).width, desc ? descOffset + 280 : 0);
     const lines = [];
@@ -6689,10 +7005,10 @@
   }
 
   // Capture computed badge styles in the original palette before applying the independent print palette.
-  function exportScene() {
+  function exportScene(chapter) {
     const root=document.documentElement;
     const previous=root.dataset.theme;
-    try { root.dataset.theme='dark'; return imageScene(); }
+    try { root.dataset.theme='dark'; return imageScene(chapter); }
     finally { root.dataset.theme=previous; }
   }
   function onPaper(scene,paper) {
@@ -6708,14 +7024,14 @@
     }))}))};
   }
 
-  function openImageExport() {
+  function openImageExport(chapter) {
     if ($('#image-export')) return;
     let scene;
-    try { scene = exportScene(); }
+    try { scene = exportScene(chapter); }
     catch (err) { toast('读取剧情图失败：' + err.message); return; }
     if (!scene) { toast('画布是空的，先加几个节点再导出'); return; }
     const ref = openModal({
-      title: '导出整张剧情图 · ' + scene.count + ' 个节点',
+      title: (chapter?'导出章节 · '+chapter.name:'导出整张剧情图')+' · ' + scene.count + ' 个节点',
       body: '<div id="image-export">' +
         '<label class="palette-row">导出背景（SVG / PNG）<select id="image-paper"><option value="dark">深色网格</option><option value="white">纯白</option></select></label>' +
         '<section class="image-choice vector"><div><h4>SVG 矢量图 <span>推荐长图</span></h4>' +
@@ -6732,7 +7048,7 @@
     });
     const box = ref.modal;
     box.setAttribute('role', 'dialog');
-    box.setAttribute('aria-label', '导出整张剧情图');
+    box.setAttribute('aria-label', chapter?'导出章节':'导出整张剧情图');
     const svg = $('#save-svg', box), png = $('#save-png', box);
     const paper=$('#image-paper',box);
     paper.value=imagePaper;
@@ -6789,6 +7105,8 @@
 
   function setDoc(doc, opts) {
     $('#empty-project').hidden=true;
+    closeNodeSearch(); closeContextMenu();
+    loadChapterView();
     if (activeDrag) activeDrag.cancel();
     opts = opts || {};
     S.doc = normalizeDoc(doc);
@@ -6953,7 +7271,7 @@
     if (mod && e.key.toLowerCase() === 'v') { e.preventDefault(); pasteNodes(viewportCenterWorld()); return; }
     if (mod && e.key.toLowerCase() === 'a') {
       e.preventDefault();
-      S.sel = new Set(S.doc.nodes.map((n) => n.id));
+      S.sel = new Set(visibleGraph.nodes.filter(n=>!n.proxyBox).map(n=>n.id));
       S.selEdgeId = null;
       renderNodes(); renderEdges(); renderInspector();
       return;
@@ -7014,6 +7332,7 @@
   }
 
   function bindEvents() {
+    bindChapters(); bindMap();
     const legend = $('#vm-legend');
     for (const type of ['pointerdown','dblclick','contextmenu']) legend.addEventListener(type, e => e.stopPropagation());
     legend.onclick = e => {
@@ -7073,6 +7392,8 @@
     }, { passive: false });
 
     el.canvas.addEventListener('dblclick', function (e) {
+      const summary = e.target.closest('.chapter-proxy');
+      if (summary) return toggleChapter(summary.dataset.chapter);
       if (e.ctrlKey || e.metaKey || e.shiftKey || e.target.closest('.seq-toggle')) return;
       const nodeElm = e.target.closest ? e.target.closest('.node') : null;
       if (nodeElm) {
@@ -7086,7 +7407,10 @@
 
     el.canvas.addEventListener('contextmenu', function (e) {
       e.preventDefault();
-      if (e.target.closest && e.target.closest('.node')) return;
+      const proxy=e.target.closest('.chapter-proxy');
+      if (proxy) return editChapter(chapterById(proxy.dataset.chapter));
+      const card=e.target.closest('.node');
+      if (card && !S.sel.has(card.dataset.id)) selectNode(card.dataset.id,false);
       openContextMenu(e, screenToWorld(e.clientX, e.clientY));
     });
 
@@ -7126,7 +7450,7 @@
     el.btnPreview.addEventListener('click', openPreview);
     el.btnCheck.addEventListener('click', openCheck);
     el.btnExport.addEventListener('click', exportJSON);
-    el.btnExportPng.addEventListener('click', openImageExport);
+    el.btnExportPng.addEventListener('click', ()=>openImageExport());
     el.btnHelp.addEventListener('click', openHelp);
     if (el.btnProjects) {
       el.btnProjects.addEventListener('click', function () { openProjects(); });
@@ -7139,6 +7463,7 @@
     });
 
     $('#btn-zoom-in').addEventListener('click', function () { zoomCenter(1.2); });
+    $('#btn-fit').addEventListener('click',fitView);
     $('#btn-zoom-out').addEventListener('click', function () { zoomCenter(1 / 1.2); });
 
     $('#add-tools').addEventListener('click', function (e) {
@@ -7212,6 +7537,7 @@
     }
 
     $('#empty-project').hidden=true;
+    loadChapterView();
     render();
     initHistory();
     applyView();

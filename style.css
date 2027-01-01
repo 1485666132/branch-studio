@@ -1102,3 +1102,40 @@ input, textarea, select { user-select: text; font-family: inherit; }
   .dav-trigger{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
   #dav-fold{gap:7px}
 }
+
+/* 章节导航和缩略图均在缩放层外，不改变卡片测量结果。 */
+#chapter-shelf { flex:0 0 clamp(174px,15vw,224px); display:flex; flex-direction:column; min-width:0; background:var(--panel); border-right:1px solid var(--line); }
+#chapter-shelf header,#ch-list section>div,#ch-list footer { display:flex; align-items:center; justify-content:space-between; }
+#chapter-shelf header { padding:10px 10px 10px 16px; font-size:13px; border-bottom:1px solid var(--line); }
+#chapter-shelf button,#map-switch { border:0; border-radius:6px; padding:6px 8px; background:none; cursor:pointer; color:var(--muted); font:inherit; font-size:12px; }
+#chapter-shelf button:hover,#map-switch:hover { background:var(--panel-3);color:var(--text); }
+#chapter-shelf #ch-toggle,#chapter-shelf [data-ch=fold] { font-size:12px;line-height:1.3;border:1px solid color-mix(in srgb,var(--accent) 55%,var(--line));background:var(--accent-soft);color:var(--text);font-weight:600;padding:5px 7px;white-space:nowrap; }
+#chapter-shelf [data-ch=fold]:hover,#chapter-shelf #ch-toggle:hover {background:var(--panel-3);border-color:var(--accent)}
+#chapter-shelf [data-ch=fold][aria-expanded=false] {border-color:var(--chapter-color);background:color-mix(in srgb,var(--chapter-color) 22%,var(--panel))}
+#chapter-shelf.compact { flex-basis:0;position:relative;z-index:6;border:0; }
+#chapter-shelf.compact :is(header strong,#ch-list,#ch-new){display:none}
+#chapter-shelf.compact header { padding:0;border:0; }
+#chapter-shelf.compact #ch-toggle { position:absolute;top:50%;transform:translateY(-50%);left:0;writing-mode:vertical-rl;background:var(--panel);border:1px solid var(--line);font-size:12px;padding:10px 5px; }
+#ch-list { overflow:auto; min-height:0; padding:10px; flex:1; }
+#ch-list section { border-left:3px solid var(--chapter-color); background:var(--panel-2); border-radius:7px; margin-bottom:10px; padding:6px; }
+#ch-list section.current { background:color-mix(in srgb,var(--chapter-color) 15%,var(--panel)); }
+#ch-list [data-ch=go] { flex:1; min-width:0; text-align:left; padding-left:3px; }
+#ch-list b,.chapter-proxy b { display:block; overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text);font-size:13px; }
+#ch-list small,.chapter-proxy small { display:block;margin-top:5px;color:var(--muted);font-size:11px; }
+#ch-list p,#ch-form p { font-size:12px;line-height:1.8;color:var(--muted);padding:0 5px; }
+#chapter-shelf #ch-new { margin:10px; padding:9px; color:var(--accent);background:var(--accent-soft); }
+#ch-form label { display:flex;align-items:center;gap:16px;margin:12px 0;font-size:13px; }
+#ch-name { flex:1;min-width:0;background:var(--panel);color:var(--text);border:1px solid var(--line);padding:9px;border-radius:7px; }
+#ch-color { cursor:pointer;border:0;padding:0;background:none;width:70px;height:30px; }
+.chapter-hidden { visibility:hidden; pointer-events:none; }
+.node.chapter-member:not(.is-sel) {border-color:var(--chapter-color)}
+.chapter-proxy { position:absolute; cursor:zoom-in; background:color-mix(in srgb,var(--panel) 90%,var(--chapter-color)); border:1px solid var(--chapter-color);box-shadow:0 4px 0 -1px var(--panel),0 5px 0 var(--chapter-color);border-radius:12px;padding:16px; }
+.chapter-proxy .port { pointer-events:none; background:var(--chapter-color); }
+.chapter-proxy {cursor:grab;user-select:none;touch-action:none}
+.chapter-proxy.dragging {cursor:grabbing;z-index:10;opacity:.88}
+.nodes:not(.vertical) .chapter-proxy .out { top:calc(50% - 6px); }
+#mini-map {position:absolute;right:14px;bottom:12px;z-index:4;border-radius:10px;background:var(--panel);border:1px solid var(--line);box-shadow:0 4px 15px #0002;overflow:hidden;}
+#map-switch {display:block;width:100%;font-size:11px;text-align:right;}
+#mini-map canvas:not([hidden]) {display:block;width:clamp(118px,15vw,200px);max-width:32vw;cursor:crosshair;background:var(--canvas-bg);}
+.canvas:has(#mini-map canvas:not([hidden])) .canvas-hint {max-width:calc(100% - 460px);overflow:hidden;text-overflow:ellipsis;}
+.ctx-menu { max-height:calc(100vh - 16px);overflow:auto; }

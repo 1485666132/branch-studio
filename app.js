@@ -383,7 +383,20 @@
 
   /* ============================ 文档规范化 ============================ */
 
-  function normalizeVariables(raw) {
+  // 分组只组织变量，不改变变量 ID、求值顺序或作用域。无组的旧文档不补写字段。
+  function normalizeVariableGroups(raw) {
+    const seen = new Set();
+    const groups = [];
+    for (const g of Array.isArray(raw) ? raw : []) {
+      if (typeof g?.id !== 'string' || !g.id || seen.has(g.id) || typeof g.name !== 'string' || !g.name.trim()) continue;
+      seen.add(g.id);
+      groups.push({id:g.id, name:g.name.trim()});
+    }
+    return groups;
+  }
+
+  function normalizeVariables(raw, groups = []) {
+    const validGroups = new Set(groups.map(g => g.id));
     const seen = new Set();
     return (Array.isArray(raw) ? raw : []).filter(v => v && typeof v === 'object').map(v => {
       const id = typeof v.id === 'string' && v.id ? v.id : uid('v');
@@ -391,7 +404,9 @@
       seen.add(id);
       const type = v.type === 'boolean' ? 'boolean' : 'integer';
       return {id, name:typeof v.name === 'string' ? v.name : '变量', type,
-        initial:type === 'boolean' ? v.initial === true : (Number.isFinite(Number(v.initial)) ? Math.trunc(Number(v.initial)) : 0)};
+        initial:type === 'boolean' ? v.initial === true : (Number.isFinite(Number(v.initial)) ? Math.trunc(Number(v.initial)) : 0),
+        ...(validGroups.has(v.groupId) ? {groupId:v.groupId} : {}),
+        ...(typeof v.note === 'string' && v.note.trim() ? {note:v.note} : {})};
     }).filter(Boolean);
   }
 
@@ -474,6 +489,7 @@
   function normalizeDoc(raw) {
     if (!raw || typeof raw !== 'object') throw new Error('不是有效的剧本文件');
     if (!Array.isArray(raw.nodes)) throw new Error('缺少 nodes 数组');
+    const variableGroups = normalizeVariableGroups(raw.variableGroups);
     const doc = {
       version: 1,
       gapRight: validSpacing(raw.gapRight), gapDown: validSpacing(raw.gapDown),
@@ -481,7 +497,8 @@
       title: typeof raw.title === 'string' ? raw.title : '未命名剧本',
       author: typeof raw.author === 'string' ? raw.author : '',
       desc: typeof raw.desc === 'string' ? raw.desc : '',
-      variables: normalizeVariables(raw.variables),
+      variableGroups,
+      variables: normalizeVariables(raw.variables, variableGroups),
       nodes: [],
       edges: []
     };
@@ -963,6 +980,7 @@
       desc: doc.desc || '',
       gapRight: validSpacing(doc.gapRight), gapDown: validSpacing(doc.gapDown),
       vertical: !!doc.vertical, elbow: !!doc.elbow,
+      ...(doc.variableGroups?.length ? {variableGroups:doc.variableGroups} : {}),
       variables: doc.variables || [],
       nodes: doc.nodes,
       edges: doc.edges,
@@ -1745,6 +1763,8 @@
     $('#direction').value = S.doc.vertical ? 'down' : 'right';
     $('#connector').value = S.doc.elbow ? 'elbow' : 'curve';
     el.nodes.innerHTML = S.doc.nodes.map(n => nodeHTML(n)).join('');
+    syncVariableView();
+    if (vm.tracking || !$('#vm-legend').hidden) updateVariableMarks();
   }
 
   function adaptiveWidth(n, doc = S.doc, copy = cardBody(n)) {
@@ -2511,17 +2531,17 @@
     } else {
       box.innerHTML = inspectorDoc();
     }
-    box.insertAdjacentHTML('beforeend', inspectorVariables());
+    renderVariableManager();
     box.querySelectorAll('[data-effect-var]').forEach(target=>onInspectorChange({target}));
   }
 
   function expressionHTML(expr) {
     const vars=S.doc.variables || [];
-    if(!vars.length) return '<div class="tip">先在全局变量中添加变量，再设置条件。</div>';
+    if(!vars.length) return '<div class="tip">先在下方「变量管理器」新建分组和变量，再设置条件。</div>';
     const selected=vars.find(v=>v.id===(expr&&expr.varId)) || vars[0];
     const value=expr || {varId:selected.id,op:'==',value:selected.type==='boolean'?true:0};
     const ops=selected.type==='boolean' ? [['==','等于'],['!=','不等于']] : [['==','等于'],['!=','不等于'],['>','大于'],['>=','大于等于'],['<','小于'],['<=','小于等于']];
-    return '<div class="expr-row"><select data-expr="varId">'+vars.map(v=>'<option value="'+esc(v.id)+'"'+(v.id===value.varId?' selected':'')+'>'+esc(v.name)+'</option>').join('')+'</select>'+ 
+    return '<div class="expr-row"><select data-expr="varId">'+variableOptions(value.varId)+'</select>'+
       '<select data-expr="op">'+ops.map(o=>'<option value="'+o[0]+'"'+(o[0]===value.op?' selected':'')+'>'+o[1]+'</option>').join('')+'</select>'+ 
       (selected.type==='boolean' ? '<select data-expr="value">'+booleanOptions(value.value)+'</select>' : '<input type="number" step="1" data-expr="value" value="'+Number(value.value||0)+'">')+'</div>';
   }
@@ -2576,7 +2596,7 @@
     h+='</div>';
     const addLabel='＋ 添加条件';
     h+='<div class="condition-add-row"><button class="btn" data-act="add-condition"'+(S.doc.variables.length?'':' disabled')+'>'+addLabel+'</button><button class="btn" data-act="add-condition-group"'+(S.doc.variables.length&&list.length?'':' disabled')+'>＋ 添加或者分组</button></div>';
-    h+='<div class="tip condition-help">同一组内为“并且”，组与组之间为“或者”；节点上不显示默认的“并且”。'+(!S.doc.variables.length?' 请先在下方添加全局变量。':'')+'</div>';
+    h+='<div class="tip condition-help">同一组内为“并且”，组与组之间为“或者”；节点上不显示默认的“并且”。'+(!S.doc.variables.length?' 请先在下方「变量管理器」新建分组和变量。':'')+'</div>';
     return h;
   }
 
@@ -2593,7 +2613,11 @@
   }
   function effectEditor(holder, index) {
     const effects=(holder.type==='ending'?holder:holder.options[index]).effects||[];
-    return '<div class="effect-editor"><select data-effect-var="'+index+'">'+(S.doc.variables||[]).map(v=>'<option value="'+esc(v.id)+'">'+esc(v.name)+' · '+(v.type==='boolean'?'布尔':'整数')+'</option>').join('')+'</select><select data-effect-op="'+index+'"><option value="add">增加</option><option value="set">设为</option><option value="toggle">反转</option></select><span class="effect-value-wrap"><input type="number" step="1" data-effect-value="'+index+'" value="1"><select data-effect-bool-value="'+index+'">'+booleanOptions(true)+'</select></span><button class="btn" data-act="add-effect" data-idx="'+index+'"'+(S.doc.variables.length?'':' disabled')+'>添加效果</button></div><div class="effect-list">'+effects.map((fx,j)=>{const v=(S.doc.variables||[]).find(x=>x.id===fx.varId);return '<div class="effect-chip">'+esc(effectText(fx))+' <button class="del" data-act="del-effect" data-idx="'+index+'" data-effect="'+j+'">✕</button></div>';}).join('')+'</div>';
+    return `<div class="effect-editor"><select data-effect-var="${index}">${variableOptions(null, 'effect')}</select>
+      <select data-effect-op="${index}"><option value="add">增加</option><option value="set">设为</option><option value="toggle">反转</option></select>
+      <span class="effect-value-wrap"><input type="number" step="1" data-effect-value="${index}" value="1"><select data-effect-bool-value="${index}">${booleanOptions(true)}</select></span>
+      <button class="btn" data-act="add-effect" data-idx="${index}"${S.doc.variables.length?'':' disabled'}>添加效果</button></div>
+      <div class="effect-list">${effects.map((fx,j)=>`<div class="effect-chip">${esc(effectText(fx))} <button class="del" data-act="del-effect" data-idx="${index}" data-effect="${j}">✕</button></div>`).join('')}</div>`;
   }
 
   function conditionsPass(conditions, values) {
@@ -2605,20 +2629,485 @@
     return !groups.length || groups.some(group => group.every(c=>testExpression(c, values)));
   }
 
-  function inspectorVariables() {
-    let h='<div class="insp-section vars-section"><h3>全局变量</h3><div class="tip">每次预览从初始值开始；选项效果会在进入后续节点时生效。</div><div class="var-list">';
-    (S.doc.variables||[]).forEach((v,i)=>{
-      h+='<div class="var-row"><input data-var="name" data-vid="'+esc(v.id)+'" value="'+esc(v.name)+'" aria-label="变量名称"><select data-var="type" data-vid="'+esc(v.id)+'"><option value="integer"'+(v.type==='integer'?' selected':'')+'>整数</option><option value="boolean"'+(v.type==='boolean'?' selected':'')+'>布尔</option></select>'+
-        (v.type==='boolean' ? '<select data-var="initial" data-vid="'+esc(v.id)+'">'+booleanOptions(v.initial)+'</select>' : '<input type="number" step="1" data-var="initial" data-vid="'+esc(v.id)+'" value="'+Number(v.initial||0)+'" aria-label="初始值">')+
-      '<button class="del" data-act="delvar" data-vid="'+esc(v.id)+'" title="删除变量">✕</button></div>';
+  /* ============================ 变量管理器 ============================ */
+
+  // 折叠是本机视图偏好，不进入剧本、撤销栈或云端摘要；追踪只在当前编辑会话有效。
+  const vm = {project:null, folded:false, closed:new Set(), tracking:'', hiddenKinds:new Set(),
+    query:'', filterClosed:new Set()};
+  function setVariableQuery(value) {
+    vm.query = value;
+    vm.filterClosed.clear();
+  }
+  function syncVariableView() {
+    if (vm.project !== PROJ.id) {
+      vm.project = PROJ.id;
+      setVariableQuery('');
+      vm.tracking = '';
+      vm.hiddenKinds.clear();
+      let prefs;
+      try { prefs = JSON.parse(localStorage.getItem('bs.varPanel.' + PROJ.id)); } catch {}
+      vm.folded = prefs?.folded === true;
+      vm.closed = new Set(Array.isArray(prefs?.closed) ? prefs.closed : []);
+    }
+    if (vm.tracking && !S.doc.variables.some(v => v.id === vm.tracking)) vm.tracking = '';
+  }
+  function rememberVariableView() {
+    try { localStorage.setItem('bs.varPanel.' + PROJ.id, JSON.stringify({folded:vm.folded, closed:[...vm.closed]})); } catch {}
+  }
+  function variableBuckets() {
+    const groups = (S.doc.variableGroups || []).map(g => ({...g, items:[]}));
+    const byId = new Map(groups.map(g => [g.id, g]));
+    const loose = {id:'', name:'未分组', items:[]};
+    for (const v of S.doc.variables) (byId.get(v.groupId) || loose).items.push(v);
+    if (loose.items.length) groups.push(loose);
+    return groups;
+  }
+  function variableType(v) { return v.type === 'boolean' ? '布尔' : '整数'; }
+  function variableOptions(selected, mode) {
+    return variableBuckets().map(g => {
+      const html = g.items.filter(v => mode !== 'score' || v.type === 'integer').map(v =>
+        `<option value="${esc(v.id)}"${v.id === selected ? ' selected' : ''}>${esc(v.name || '未命名')}${mode === 'effect' ? ' · ' + variableType(v) : ''}</option>`
+      ).join('');
+      return html && S.doc.variableGroups?.length ? `<optgroup label="${esc(g.name)}">${html}</optgroup>` : html;
+    }).join('');
+  }
+
+  function variableRow(v, count) {
+    const id = esc(v.id), bool = v.type === 'boolean';
+    const grip = '拖动排序或移到其他分组；方向键 ↑↓ 排序，←→ 换组';
+    return `<div class="var-item${vm.tracking === v.id ? ' is-tracked' : ''}${count ? ' is-used' : ''}" data-vid="${id}">
+      <button type="button" class="vm-grip" title="${grip}" aria-label="移动${esc(v.name)}，${grip}"></button>
+      <div class="var-body">
+      <div class="var-row">
+        <input data-var="name" data-vid="${id}" value="${esc(v.name)}" aria-label="变量名称" placeholder="变量名" title="${count ? `已引用 ${count} 处` : '暂无引用'}">
+        <select data-var="type" data-vid="${id}" aria-label="变量类型"><option value="integer"${bool?'':' selected'}>整数</option><option value="boolean"${bool?' selected':''}>布尔</option></select>
+        ${bool ? `<select data-var="initial" data-vid="${id}" aria-label="初始值">${booleanOptions(v.initial)}</select>` : `<input type="number" step="1" data-var="initial" data-vid="${id}" value="${Number(v.initial || 0)}" aria-label="初始值">`}
+      </div>
+      <div class="var-actions">
+        <button class="vm-link subtle" data-act="add-note" data-vid="${id}"${v.note ? ' hidden' : ''}>添加备注</button>
+        <button class="vm-link" data-act="track-var" data-vid="${id}" aria-pressed="${v.id === vm.tracking}" title="查看引用并高亮画布上的相关节点">${v.id === vm.tracking ? '结束追踪' : '追踪引用'} · ${count}</button>
+        <button class="vm-link vm-danger" data-act="delvar" data-vid="${id}" title="删除变量">删除</button>
+      </div>
+      ${v.note ? variableNote(v) : ''}</div></div>`;
+  }
+  function variableNote(v) {
+    return `<textarea class="vm-note" rows="2" data-var="note" data-vid="${esc(v.id)}" aria-label="变量备注" placeholder="写下变量的用途…">\n${esc(v.note)}</textarea>`;
+  }
+
+  function variableSection(refs) {
+    const header = `<div class="vm-line"><button class="vm-fold" data-act="fold-vars" aria-expanded="${!vm.folded}">变量管理器 <small>${S.doc.variables.length}</small></button>
+      ${vm.folded ? '' : '<button class="vm-link" data-act="add-group">＋ 新建分组</button>'}</div>`;
+    const body = vm.folded ? '' : `<div class="vm-search"><input type="search" id="vm-search" placeholder="搜索变量名、备注或分组" aria-label="搜索变量名、备注或分组" autocomplete="off" value="${esc(vm.query)}"></div>
+      <div class="vm-groups">${variableGroupsHTML(refs)}</div>`;
+    return `<section class="insp-section vars-section">${header}${body}</section>`;
+  }
+  function variableGroupsHTML(refs) {
+    const query = vm.query.trim().toLowerCase();
+    const matches = text => (text || '').toLowerCase().includes(query);
+    const hidden = [];
+    const body = variableBuckets().map(g => {
+      const id = esc(g.id), closed = (query ? vm.filterClosed : vm.closed).has(g.id);
+      const items = !query || matches(g.name) ? g.items : g.items.filter(v => matches(v.name) || matches(v.note));
+      if (query && !items.length && !matches(g.name)) {
+        // 拖动搜索结果时仍能移入未匹配的分组，不改变已有结果的位置。
+        hidden.push(`<div class="vm-drop-group" data-group="${id}">移到「${esc(g.name)}」</div>`);
+        return '';
+      }
+      return `<section class="vm-group" data-group="${id}">
+        <div class="vm-line"><button class="vm-fold" data-act="fold-group" aria-expanded="${!closed}" title="${esc(g.name)}"><span>${esc(g.name)}</span><small>${items.length === g.items.length ? items.length : items.length + '/' + g.items.length}</small></button>
+          ${g.id ? '<button class="vm-link subtle" data-act="rename-group">改名</button><button class="vm-link subtle" data-act="remove-group" title="解散分组，保留所有变量">解散</button>' : ''}</div>
+        ${closed ? '' : `<div class="var-list">${items.length ? '<div class="var-row var-labels"><span>变量名</span><span>类型</span><span>初始值</span></div>' : ''}
+          ${items.map(v => variableRow(v, refs.get(v.id)?.length || 0)).join('')}
+          <button class="vm-add" data-act="addvar">＋ 新建变量</button></div>`}
+      </section>`;
+    }).join('');
+    return body ? body + hidden.join('') : `<p class="vm-empty" role="status">${query ? '没有匹配的变量或分组' : '先新建分组，再在组内添加变量。'}</p>`;
+  }
+  function filterVariables(value) {
+    setVariableQuery(value);
+    // 只更新列表，避免打断中文输入法、光标和搜索框焦点。
+    $('.vm-groups', el.inspector).innerHTML = variableGroupsHTML(variableReferences());
+  }
+
+  function revealVariable(v, editName) {
+    vm.folded = false;
+    setVariableQuery('');
+    vm.closed.delete(v.groupId || '');
+    rememberVariableView();
+    renderInspector();
+    const input = $$('[data-var="name"]', el.inspector).find(t => t.dataset.vid === v.id);
+    input?.closest('.var-item').scrollIntoView({block:'nearest'});
+    if (editName && input) { input.focus(); input.select(); }
+  }
+
+  function editGroup(group) {
+    const doc = S.doc;
+    const ref = openModal({
+      title:group ? '重命名分组' : '新建分组',
+      body:`<div class="field vm-form"><label for="vm-group-name">分组名称</label><input id="vm-group-name" placeholder="例如：角色好感度" value="${esc(group?.name)}"><div class="vm-error" role="alert"></div></div>`,
+      footer:`<div class="grow"></div><button class="btn" data-close>取消</button><button class="btn accent" id="vm-save-group">${group ? '保存' : '创建分组'}</button>`
     });
-    h+='</div><button class="btn wide" data-act="addvar">＋ 添加变量</button></div>'; return h;
+    const input = $('#vm-group-name', ref.modal);
+    function save() {
+      if (doc !== S.doc || !ref.modal.isConnected) { ref.close(); return; }
+      const name = input.value.trim(), groups = doc.variableGroups || [];
+      if (!name || name === '未分组' || groups.some(g => g !== group && g.name === name)) {
+        $('.vm-error', ref.modal).textContent = !name ? '请输入分组名称' : '该名称已使用，请换个名字';
+        input.focus(); return;
+      }
+      commitNow();
+      const id = group?.id || uid('vg');
+      if (group) group.name = name;
+      else (doc.variableGroups ||= []).push({id, name});
+      setVariableQuery('');
+      ref.close();
+      renderInspector(); commitNow();
+      $$('.vm-group', el.inspector).find(t => t.dataset.group === id)?.scrollIntoView({block:'nearest'});
+    }
+    $('#vm-save-group', ref.modal).onclick = save;
+    input.onkeydown = e => { if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); save(); } };
+    input.focus(); input.select();
+  }
+
+  function handleVariableAction(btn, act) {
+    const gid = btn.closest('.vm-group')?.dataset.group;
+    const groups = S.doc.variableGroups || [], group = groups.find(g => g.id === gid);
+    const v = btn.dataset.vid && S.doc.variables.find(x => x.id === btn.dataset.vid);
+    if (act === 'fold-vars' || act === 'fold-group') {
+      const closed = vm.query.trim() ? vm.filterClosed : vm.closed;
+      if (act === 'fold-vars') vm.folded = !vm.folded;
+      else if (closed.has(gid)) closed.delete(gid); else closed.add(gid);
+      rememberVariableView(); renderVariableManager();
+    } else if (act === 'add-note' && v) {
+      const body = btn.closest('.var-body');
+      btn.hidden = true;
+      body.insertAdjacentHTML('beforeend', variableNote(v));
+      $('.vm-note', body).focus();
+    } else if (act === 'add-group') editGroup();
+    else if (act === 'rename-group' && group) editGroup(group);
+    else if (act === 'remove-group' && group) {
+      const count = S.doc.variables.filter(x => x.groupId === gid).length;
+      showConfirm(`解散「${group.name}」？${count ? `组内 ${count} 个变量将移到「未分组」，节点引用全部保留。` : '这是一个空分组。'}`, '解散分组', () => {
+        if (!S.doc.variableGroups?.includes(group)) return;
+        commitNow();
+        for (const x of S.doc.variables) if (x.groupId === gid) delete x.groupId;
+        S.doc.variableGroups = groups.filter(g => g !== group);
+        setVariableQuery('');
+        vm.closed.delete(gid); vm.closed.delete(''); rememberVariableView();
+        renderInspector(); commitNow();
+      });
+    } else if (act === 'addvar' && (group || gid === '')) {
+      commitNow();
+      let i = 1;
+      const names = new Set(S.doc.variables.map(x => x.name));
+      while (names.has('新变量' + i)) i++;
+      const added = {id:uid('v'), name:'新变量' + i, type:'integer', initial:0, ...(gid ? {groupId:gid} : {})};
+      S.doc.variables.push(added);
+      revealVariable(added, true); commitNow();
+    } else if (act === 'delvar' && v) confirmVariableChange(v);
+    else if (act === 'track-var' && v) trackVariable(v.id === vm.tracking ? '' : v.id);
+    else if (act === 'stop-tracking') trackVariable('');
+    else if (act === 'ref-jump') jumpToReference(btn);
+    else if (act === 'fold-refs') {
+      const key = btn.dataset.kind;
+      if (vm.hiddenKinds.has(key)) vm.hiddenKinds.delete(key); else vm.hiddenKinds.add(key);
+      btn.setAttribute('aria-expanded', String(!vm.hiddenKinds.has(key)));
+      btn.nextElementSibling.hidden = vm.hiddenKinds.has(key);
+    }
+  }
+
+  // 变量顺序由原数组保存。以目标卡片 ID 而非列表下标定位，过滤时不重排其他变量。
+  function moveVariable(v, gid, anchorId, after, keyboard = false) {
+    const vars = S.doc.variables, from = vars.indexOf(v);
+    if (from < 0 || anchorId === v.id || (gid && !S.doc.variableGroups?.some(g => g.id === gid))) return;
+    const rest = vars.slice();
+    rest.splice(from, 1);
+    let to = rest.length;
+    if (anchorId) {
+      to = rest.findIndex(x => x.id === anchorId && (x.groupId || '') === gid);
+      if (to < 0) return;
+      if (after) to++;
+    } else {
+      for (let i = rest.length - 1; i >= 0; i--) {
+        if ((rest[i].groupId || '') === gid) { to = i + 1; break; }
+      }
+    }
+    if (from === to && (v.groupId || '') === gid) return;
+    commitNow();
+    if (gid) v.groupId = gid; else delete v.groupId;
+    rest.splice(to, 0, v);
+    S.doc.variables = rest;
+    commitNow();
+    vm.closed.delete(gid); vm.filterClosed.delete(gid); rememberVariableView();
+    const q = vm.query.trim().toLowerCase();
+    if (q && ![v.name, v.note, S.doc.variableGroups?.find(g => g.id === gid)?.name || '未分组'].some(s => s?.toLowerCase().includes(q))) setVariableQuery('');
+    // 保留检查器里尚未点「添加效果」的选择，不重建节点表单。
+    for (const menu of $$('[data-effect-var], [data-expr="varId"], [data-seq-var]', el.inspector)) {
+      const mode = menu.hasAttribute('data-seq-var') ? 'score' : menu.hasAttribute('data-effect-var') ? 'effect' : '';
+      menu.innerHTML = (mode === 'score' ? '<option value="">请选择</option>' : '') + variableOptions(menu.value, mode);
+    }
+    renderVariableManager();
+    const item = $$('.var-item', el.inspector).find(t => t.dataset.vid === v.id);
+    if (!item) return;
+    if (keyboard) $('.vm-grip', item).focus({preventScroll:true});
+    item.scrollIntoView({block:'nearest'});
+  }
+
+  function moveVariableByKey(e) {
+    if (!e.target.matches('.vm-grip') || !['ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(e.key) || activeDrag) return;
+    e.preventDefault(); e.stopPropagation();
+    const item = e.target.closest('.var-item'), group = item.closest('.vm-group');
+    const v = S.doc.variables.find(x => x.id === item.dataset.vid);
+    if (!v) return;
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+      const groups = variableBuckets();
+      const target = groups[groups.findIndex(g => g.id === group.dataset.group) + (e.key === 'ArrowLeft' ? -1 : 1)];
+      if (target) moveVariable(v, target.id, null, true, true);
+    } else {
+      const after = e.key === 'ArrowDown';
+      const sibling = after ? item.nextElementSibling : item.previousElementSibling;
+      if (sibling?.matches('.var-item')) moveVariable(v, group.dataset.group, sibling.dataset.vid, after, true);
+    }
+  }
+
+  function dragVariable(e) {
+    if (activeDrag || e.button !== 0 || !e.isPrimary || e.target.closest('input,textarea,select,button:not(.vm-grip)')) return;
+    const item = e.target.closest('.var-item');
+    if (!item) return;
+    const v = S.doc.variables.find(x => x.id === item.dataset.vid);
+    if (!v) return;
+    const panel = el.inspector, list = item.closest('.vm-groups');
+    let marker, badge, point, frame, lastTime;
+    function aim(ev) {
+      if (marker) delete marker.dataset.insert;
+      marker = null;
+      const group = document.elementFromPoint(ev.clientX, ev.clientY)?.closest('[data-group]');
+      if (!group || !list.contains(group)) return;
+      const cards = $$('.var-item', group);
+      const target = cards.find(c => {
+        const r = c.getBoundingClientRect();
+        return ev.clientY < r.bottom + 3;
+      }) || cards.at(-1);
+      if (target === item) return;
+      const box = target?.getBoundingClientRect();
+      const after = !box || ev.clientY > box.top + box.height / 2;
+      marker = target || group;
+      marker.dataset.insert = !target ? 'group' : after ? 'after' : 'before';
+      return [group.dataset.group, target?.dataset.vid, after];
+    }
+    function scroll(now) {
+      frame = 0;
+      const rect = panel.getBoundingClientRect();
+      if (point.clientX < rect.left || point.clientX > rect.right || point.clientY < rect.top || point.clientY > rect.bottom) return;
+      const top = $('.insp-head', panel)?.getBoundingClientRect().bottom || rect.top;
+      const rate = edgeRate(point.clientY - top, rect.bottom - top);
+      if (!rate) return;
+      const old = panel.scrollTop;
+      panel.scrollTop += rate * Math.min(40, now - lastTime) * 0.65;
+      lastTime = now;
+      if (panel.scrollTop !== old) aim(point);
+      frame = requestAnimationFrame(scroll);
+    }
+    beginDrag(e, ev => {
+      if (!badge) {
+        list.classList.add('vm-dragging'); item.classList.add('vm-origin');
+        badge = document.createElement('div'); badge.className = 'vm-drag-badge';
+        badge.textContent = v.name || '未命名'; document.body.append(badge);
+      }
+      point = ev;
+      badge.style.left = Math.max(2, ev.clientX - badge.offsetWidth - 14) + 'px';
+      badge.style.top = Math.max(2, ev.clientY - badge.offsetHeight / 2) + 'px';
+      aim(ev);
+      if (!frame) { lastTime = performance.now(); frame = requestAnimationFrame(scroll); }
+    }, (cancelled, moved, up) => {
+      const target = !cancelled && moved && item.isConnected && aim(up);
+      cancelAnimationFrame(frame);
+      if (marker) delete marker.dataset.insert;
+      badge?.remove(); item.classList.remove('vm-origin'); list.classList.remove('vm-dragging');
+      if (target) moveVariable(v, ...target);
+    }, {canvas:panel});
+  }
+
+  // 颜色、追踪与高亮只统计当前模式的绑定。仅清理前的影响清单需要包含停用规则。
+  const referenceKinds = {write:'值修改', option:'选项判断', condition:'条件判断'};
+  function variableReferences(onlyId, {includeInactive = false} = {}) {
+    const index = new Map();
+    for (const n of S.doc.nodes) {
+      function add(id, kind, rule, label, inactive, optionIndex) {
+        if (!id || (onlyId && id !== onlyId) || (inactive && !includeInactive)) return;
+        if (!index.has(id)) index.set(id, []);
+        index.get(id).push({n, kind, rule, label, inactive, optionIndex});
+      }
+      for (const fx of n.effects || []) add(fx.varId, 'write', fx, '结局奖励', n.type !== 'ending');
+      if (n.sequence?.varId) add(n.sequence.varId, 'write', null, `连选计分 · ${n.sequence.answers.length} 轮`, !isSequence(n));
+      let group = 1;
+      for (const c of n.conditions || []) {
+        if (c.join === 'or') group++;
+        add(c.varId, 'condition', c, '条件组 ' + group, n.type !== 'condition');
+      }
+      (n.options || []).forEach((o,i) => {
+        const label = `选项 ${i + 1} · ${o.text?.trim() || '未命名'}`;
+        const inactive = n.type !== 'choice' || isSequence(n);
+        for (const fx of o.effects || []) add(fx.varId, 'write', fx, label, inactive, i);
+        for (const c of o.conditions || []) add(c.varId, 'option', c, label, inactive, i);
+      });
+    }
+    return index;
+  }
+
+  function referenceDetail({kind,rule}) {
+    if (!rule) return '答对 +1';
+    if (kind === 'write') {
+      if (rule.op === 'toggle') return '反转';
+      if (rule.op === 'add') return (rule.value >= 0 ? '+' : '') + rule.value;
+      return '设为 ' + valueText(rule.value);
+    }
+    return ({'==':'=', '!=':'≠', '>=':'≥', '<=':'≤'}[rule.op] || rule.op) + ' ' + valueText(rule.value);
+  }
+  function referenceSummary(rows) {
+    return `共 ${rows.length} 处引用 · ${new Set(rows.map(r => r.n.id)).size} 个节点`;
+  }
+  function referenceList(rows, confirm = false) {
+    if (!rows.length) return '<p class="vm-empty">当前没有启用的规则引用此变量。</p>';
+    return Object.entries(referenceKinds).map(([kind, label]) => {
+      const items = rows.filter(r => r.kind === kind);
+      if (!items.length) return '';
+      const collapsed = !confirm && vm.hiddenKinds.has(kind);
+      const title = `<i class="vm-dot"></i>${label}<small>${items.length} 处</small>`;
+      const head = confirm ? `<div class="vm-cat">${title}</div>` : `<button data-act="fold-refs" data-kind="${kind}" class="vm-fold" aria-expanded="${!collapsed}">${title}</button>`;
+      return `<section class="vm-kind vm-${kind}">${head}<div${collapsed ? ' hidden' : ''}>${items.map(r => {
+        const node = (r.n.title || r.n.speaker || r.n.text || titleOf(r.n)).trim();
+        const detail = `${r.inactive ? '暂未启用 · ' : ''}${r.label}`;
+        const text = `<span><b>${esc(node)}</b><small>${esc(detail)}</small></span><strong>${esc(referenceDetail(r))}</strong>`;
+        if (confirm) return `<div class="vm-ref">${text}</div>`;
+        const opt = r.optionIndex == null || r.inactive ? '' : ` data-option-index="${r.optionIndex}"`;
+        return `<button class="vm-ref" data-act="ref-jump" data-node="${esc(r.n.id)}"${opt} title="${esc(node + ' · ' + detail + ' · 点击定位')}"${S.sel.has(r.n.id) ? ' aria-current="true"' : ''}>${text}</button>`;
+      }).join('')}</div></section>`;
+    }).join('');
+  }
+
+  function renderReferencePanel(rows) {
+    const section = $('.vars-section', el.inspector);
+    const old = section && $('.vm-trace', section);
+    const top = old?.querySelector('.vm-refs')?.scrollTop || 0;
+    old?.remove();
+    if (!section || !vm.tracking || vm.folded) return;
+    const v = S.doc.variables.find(x => x.id === vm.tracking);
+    if (!v) return;
+    rows ||= variableReferences(v.id).get(v.id) || [];
+    $('.vm-search', section).insertAdjacentHTML('afterend', `<section class="vm-trace${rows.length ? ' is-used' : ''}">
+      <div class="vm-line"><b title="${esc(v.name)}">${esc(v.name || '未命名')}</b><button class="vm-link" data-act="stop-tracking">结束追踪</button></div>
+      <div class="vm-info">${variableType(v)} · 初始值 ${esc(valueText(v.initial))}</div>
+      <div class="vm-info">${referenceSummary(rows)}</div>
+      <div class="vm-refs">${referenceList(rows)}</div></section>`);
+    $('.vm-refs', section).scrollTop = top;
+  }
+
+  function renderVariableManager() {
+    syncVariableView();
+    const refs = vm.folded ? new Map() : variableReferences();
+    const old = $('.vars-section', el.inspector);
+    const html = variableSection(refs);
+    if (old) old.outerHTML = html;
+    else el.inspector.insertAdjacentHTML('beforeend', html);
+    renderReferencePanel(refs.get(vm.tracking) || []);
+  }
+
+  function updateVariableMarks() {
+    const legend = $('#vm-legend');
+    const v = S.doc.variables.find(x => x.id === vm.tracking);
+    const rows = v ? variableReferences(v.id).get(v.id) || [] : [];
+    const uses = new Map();
+    for (const r of rows) {
+      if (!uses.has(r.n.id)) uses.set(r.n.id, new Set());
+      uses.get(r.n.id).add(r.kind);
+    }
+    for (const card of el.nodes.children) {
+      const kinds = uses.get(card.dataset.id);
+      if (kinds) card.dataset.varUses = [...kinds].join(' ');
+      else delete card.dataset.varUses;
+    }
+    legend.hidden = !v;
+    legend.innerHTML = v ? `<button class="vm-link" data-show-refs title="查看引用明细">${esc(v.name || '未命名')} · ${uses.size} 个节点</button>` +
+      Object.entries(referenceKinds).map(([kind,label]) => `<span class="vm-${kind}"><i class="vm-dot"></i>${label}</span>`).join('') +
+      '<button class="vm-link" data-clear-refs aria-label="结束追踪" title="结束追踪 (Esc)">✕</button>' : '';
+  }
+  function showReferencePanel() {
+    if (el.inspector.hidden) $('#panel-toggle').click();
+    if (vm.folded) { vm.folded = false; rememberVariableView(); renderVariableManager(); }
+    $('.vm-trace', el.inspector)?.scrollIntoView({block:'nearest'});
+  }
+  function trackVariable(id) {
+    vm.tracking = id;
+    vm.hiddenKinds.clear();
+    renderVariableManager();
+    updateVariableMarks();
+    if (id) showReferencePanel();
+  }
+  function jumpToReference(btn) {
+    const id = btn.dataset.node;
+    if (!nodeById(id)) return;
+    const scroll = btn.closest('.vm-refs').scrollTop;
+    const offset = btn.closest('.vm-trace').getBoundingClientRect().top;
+    selectNode(id, false);
+    centerOn(id);
+    if (btn.dataset.optionIndex != null) {
+      const details = $$('.opt-rules', el.inspector)[Number(btn.dataset.optionIndex)];
+      if (details) details.open = true;
+    }
+    // 切换节点会重建右栏；保留引用列表所在位置，便于逐条检查。
+    const trace = $('.vm-trace', el.inspector);
+    if (trace) {
+      $('.vm-refs', trace).scrollTop = scroll;
+      el.inspector.scrollTop += trace.getBoundingClientRect().top - offset;
+    }
+  }
+
+  function removeVariableBindings(id) {
+    const keep = item => item.varId !== id;
+    for (const n of S.doc.nodes) {
+      if (n.sequence?.varId === id) n.sequence.varId = '';
+      if (n.conditions) n.conditions = filterConditionList(n.conditions, keep);
+      if (n.effects) n.effects = n.effects.filter(keep);
+      for (const o of n.options || []) {
+        if (o.conditions) o.conditions = o.conditions.filter(keep);
+        if (o.effects) o.effects = o.effects.filter(keep);
+      }
+    }
+  }
+  function confirmVariableChange(v, type) {
+    const rows = variableReferences(v.id, {includeInactive:true}).get(v.id) || [];
+    const active = rows.filter(r => !r.inactive);
+    const inactiveCount = rows.length - active.length;
+    const summary = inactiveCount ? `当前引用 ${active.length} 处 · 暂未启用 ${inactiveCount} 处 · 涉及 ${new Set(rows.map(r => r.n.id)).size} 个节点` : referenceSummary(rows);
+    const action = type ? `改为${type === 'boolean' ? '布尔' : '整数'}` : '删除变量';
+    const before = snapshot();
+    function apply() {
+      if (!S.doc.variables.includes(v) || snapshot() !== before) { toast('剧本已变化，请重新核对引用'); return; }
+      commitNow();
+      removeVariableBindings(v.id);
+      if (type) {
+        v.type = type;
+        v.initial = type === 'boolean' ? Boolean(v.initial) : Number(v.initial);
+      } else S.doc.variables = S.doc.variables.filter(x => x !== v);
+      render(); commitNow();
+      toast((type ? '已修改变量类型' : '已删除变量') + '，可按 Ctrl+Z 撤销');
+    }
+    if (type && !rows.length) { apply(); return; }
+    const ref = openModal({
+      title:action + ' · ' + (v.name || '未命名'),
+      body:`<section class="vm-impact"><b>${summary}</b>
+        ${rows.length ? `<p>确认后将清除以下绑定，保留节点和连线。${inactiveCount ? '暂未启用的规则也会清除，切回原模式时不会恢复。' : ''}${active.length ? '判断结果或可选路线可能改变。' : ''}${active.some(r => !r.rule) ? '连选计分变量将清空，需重新指定。' : ''}</p>` : ''}
+        ${referenceList(rows, true)}</section>`,
+      footer:`<div class="grow"></div><button class="btn" data-close>取消</button><button class="btn vm-confirm" id="cf-ok">${type ? '清除引用并' + action : '确认删除'}</button>`
+    });
+    $('.modal-foot [data-close]', ref.modal).focus();
+    $('#cf-ok', ref.modal).onclick = () => { ref.close(); apply(); };
   }
 
   function sequenceEditor(n) {
     const plan = sequencePlan(n), seq = n.sequence;
-    const variables = S.doc.variables.filter(v => v.type === 'integer');
-    const scores = variables.map(v => `<option value="${esc(v.id)}"${v.id === seq.varId ? ' selected' : ''}>${esc(v.name || '未命名')}</option>`).join('');
+    const scores = variableOptions(seq.varId, 'score');
     const counts = Array.from({length: MAX_ROUNDS - 1}, (_, i) =>
       `<option value="${i + 2}"${i + 2 === plan.count ? ' selected' : ''}>${i + 2} 轮</option>`).join('');
     const rows = n.options.map((o, i) => {
@@ -3730,17 +4219,16 @@
     return {write,start,exit,tracked,skipLocal,deleteDialog};
   })();
 
-  const APP_VERSION = '1.2.61';
+  const APP_VERSION = '1.2.62';
   const VERSION_NOTES = [
-    '- 画布节点正文每行最多 15 个字，手动换行后按最长一行重新计算宽度。自动换行同样用于图片导出，不改动剧本原文。',
-    '- 修复自带示例中节点重叠、连线折返的问题。「项目 → 载入示例」可新建一份按当前样式排好的示例。',
-    '- Windows 独立版新增「设置 → 云同步」，支持坚果云与自定义 WebDAV，可选择全部或指定剧本。',
-    '- WebDAV 账号设置保存后自动折叠，修改同步项目无需展开。云同步面板顶部可直接进入「云端项目与回收站」。',
-    '- 支持启动、保存后、定时和退出前同步。断网时仍可本地保存，联网后重试。',
-    '- 两台设备分别修改时保留冲突副本，接收更新前备份本地项目。',
-    '- 新增「云端项目与回收站」，可仅从本机移除、仅删除云端副本，或从所有同步设备删除。',
-    '- 云端回收站默认保留 30 天，支持恢复和提前清空。离线删除可在同步前撤销，未上传的改动会另存为本地副本。',
-    '- 修复部分 WebDAV 服务因版本号格式不同而无法删除云端副本的问题。无法读取服务器时间时仍可手动清理，不会自动过期。'
+    '- 右侧变量管理器支持新建、改名和解散分组，组内可新建变量并跨组移动。旧剧本的变量显示在「未分组」。',
+    '- 拖动变量卡片即可排序或移入其他分组，已被引用的变量名显示为绿色。',
+    '- 变量名颜色、引用计数和画布高亮只统计当前模式启用的规则，切换选择模式后保留的备用规则不再误标为使用中。',
+    '- 变量支持多行备注，可在管理器顶部按变量名、备注或分组搜索。',
+    '- 管理器与各组可独立折叠，本机按剧本记住折叠状态。条件、效果和连选计分下拉列表按组显示。',
+    '- 新增变量引用追踪，按值修改、选项判断和条件判断列出明细，点击记录即可选中并居中对应节点。',
+    '- 画布用绿、橙、紫三色标记变量用途，同一节点有多种用途时分色显示。追踪标记不进入导出图片。',
+    '- 删除变量或变更已引用变量的类型前，列出受影响的节点和规则，包括结局奖励、连选计分和暂未启用的规则。'
   ].join('\n');
   const RELEASE_REPO = 'XDL1109/branch-studio';
   const RELEASE_URL = 'https://github.com/' + RELEASE_REPO + '/releases/';
@@ -3911,7 +4399,7 @@
     } finally { updateBusy = false; close.disabled = false; updateControls(); }
   }
   function openHelp() {
-    openModal({title:'使用说明',wide:true,body:'<div class="help-grid"><section><h4>画布操作</h4><ul><li>拖动画布空白处可平移，滚轮缩放。</li><li>拖节点右侧圆点到目标节点即可连线。</li><li>Ctrl 单击或 Ctrl 框选切换选择；Shift 框选追加。</li><li>双击空白处新建场景，双击节点编辑标题。</li><li>鼠标停在画布边缘可自动平移；Esc 取消当前操作。</li></ul></section><section><h4>快捷键</h4><ul class="keys"><li><span>搜索节点</span><kbd>Ctrl F</kbd></li><li><span>搜索结果切换</span><kbd>↑ / ↓</kbd></li><li><span>撤销 / 重做</span><kbd>Ctrl Z / Ctrl Shift Z</kbd></li><li><span>删除选中</span><kbd>Delete</kbd></li><li><span>复制节点</span><kbd>Ctrl D</kbd></li><li><span>全选</span><kbd>Ctrl A</kbd></li><li><span>适应画布</span><kbd>Ctrl 0</kbd></li><li><span>复制 / 粘贴</span><kbd>Ctrl C / Ctrl V</kbd></li></ul><p>按 Ctrl+F 在顶部搜索节点标题、正文、说话人、选项、条件和变量操作。输入后自动选中并居中显示第一个结果；按 ↑ / ↓ 切换时，每个命中节点都会移到画布中央。点 × 或按 Esc 关闭搜索，节点画布保持清晰。</p></section><section><h4>变量与预览</h4><ul><li>在右侧全局变量中添加整数或布尔变量，并设置初始值。</li><li>选项下方的紫色条件须全部满足。选中后执行右侧操作，进入结局时执行结局操作。通关后可带着当前变量开启下一周目。</li><li>条件节点可配置变量比较，预览按比较结果只开放对应出口。</li><li>每次重新开始预览都会重置到变量初始值。</li></ul></section><section><h4>整理与保存</h4><ul><li>选择整理方式后点「整理」，已固定的节点不会移动。</li><li>「居中」让每层整体居中，按上一层的节点顺序排列各组分支，组内按选项顺序排列。竖向布局从左到右，横向布局从上到下。</li><li>「树形」让每层子节点围绕上一级节点居中展开。横向按每列实际高度、竖向按每行实际宽度收拢短分支。旧项目点「整理」后应用。</li><li>折线会自动调整折点，尽量避开相邻分支。中点附近受阻时，会先在其他位置尝试两折连接，再考虑绕行。同一节点通往同一目标的选项仍可合流。</li><li>合并回线与节点至少相隔一格（24 px）。为减少交叉或重叠，回线可以离节点更远。</li><li>从「新建节点」选择节点类型。项目自动保存，从「项目」导入 JSON，从「导出」选择「导出图」或「导出JSON」。</li><li>横向和竖向层间距最少 3 格（72 px），留空使用默认间距。点击「整理」应用。</li><li>每次启动时检查一次 GitHub 正式版，也可在「设置」中点击「检查更新」。独立版点击「更新」会保存项目、下载并校验安装包。确认 Windows 授权后自动安装、重启并显示更新说明。手动覆盖安装时，安装器会等待同一位置的编辑器保存并退出；若旧版不支持，请手动保存、退出后重试。浏览器版需手动运行安装包。检查或下载失败可重试或打开发布页。不上传剧本。</li><li>导出图支持 SVG 和高分辨率 PNG。</li></ul></section></div>',footer:'<div class="grow"></div><button class="btn" data-close>知道了</button>'});
+    openModal({title:'使用说明',wide:true,body:'<div class="help-grid"><section><h4>画布操作</h4><ul><li>拖动画布空白处可平移，滚轮缩放。</li><li>拖节点右侧圆点到目标节点即可连线。</li><li>Ctrl 单击或 Ctrl 框选切换选择；Shift 框选追加。</li><li>双击空白处新建场景，双击节点编辑标题。</li><li>鼠标停在画布边缘可自动平移；Esc 取消当前操作。</li></ul></section><section><h4>快捷键</h4><ul class="keys"><li><span>搜索节点</span><kbd>Ctrl F</kbd></li><li><span>搜索结果切换</span><kbd>↑ / ↓</kbd></li><li><span>撤销 / 重做</span><kbd>Ctrl Z / Ctrl Shift Z</kbd></li><li><span>删除选中</span><kbd>Delete</kbd></li><li><span>复制节点</span><kbd>Ctrl D</kbd></li><li><span>全选</span><kbd>Ctrl A</kbd></li><li><span>适应画布</span><kbd>Ctrl 0</kbd></li><li><span>复制 / 粘贴</span><kbd>Ctrl C / Ctrl V</kbd></li></ul><p>按 Ctrl+F 在顶部搜索节点标题、正文、说话人、选项、条件和变量操作。输入后自动选中并居中显示第一个结果；按 ↑ / ↓ 切换时，每个命中节点都会移到画布中央。点 × 或按 Esc 关闭搜索，节点画布保持清晰。</p></section><section><h4>变量与预览</h4><ul><li>在右侧「变量管理器」新建分组，再在组内添加整数或布尔变量。分组不改变作用域。旧变量位于「未分组」。</li><li>变量名变绿表示当前模式有引用。点「追踪引用」查看已启用的绑定，点击记录定位节点。绿、橙、紫分别表示值修改、选项判断、条件判断；按 Esc 结束。停用的绑定在切回对应模式后重新计入。</li><li>解散分组保留变量。删除变量或修改类型会清除相关引用，确认前请核对影响列表。</li><li>选项下方的紫色条件须全部满足。选中后执行右侧操作，进入结局时执行结局操作。通关后可带着当前变量开启下一周目。</li><li>条件节点可配置变量比较，预览按比较结果只开放对应出口。</li><li>每次重新开始预览都会重置到变量初始值。</li></ul></section><section><h4>整理与保存</h4><ul><li>选择整理方式后点「整理」，已固定的节点不会移动。</li><li>「居中」让每层整体居中，按上一层的节点顺序排列各组分支，组内按选项顺序排列。竖向布局从左到右，横向布局从上到下。</li><li>「树形」让每层子节点围绕上一级节点居中展开。横向按每列实际高度、竖向按每行实际宽度收拢短分支。旧项目点「整理」后应用。</li><li>折线会自动调整折点，尽量避开相邻分支。中点附近受阻时，会先在其他位置尝试两折连接，再考虑绕行。同一节点通往同一目标的选项仍可合流。</li><li>合并回线与节点至少相隔一格（24 px）。为减少交叉或重叠，回线可以离节点更远。</li><li>从「新建节点」选择节点类型。项目自动保存，从「项目」导入 JSON，从「导出」选择「导出图」或「导出JSON」。</li><li>横向和竖向层间距最少 3 格（72 px），留空使用默认间距。点击「整理」应用。</li><li>每次启动时检查一次 GitHub 正式版，也可在「设置」中点击「检查更新」。独立版点击「更新」会保存项目、下载并校验安装包。确认 Windows 授权后自动安装、重启并显示更新说明。手动覆盖安装时，安装器会等待同一位置的编辑器保存并退出；若旧版不支持，请手动保存、退出后重试。浏览器版需手动运行安装包。检查或下载失败可重试或打开发布页。不上传剧本。</li><li>导出图支持 SVG 和高分辨率 PNG。</li></ul></section></div>',footer:'<div class="grow"></div><button class="btn" data-close>知道了</button>'});
   }
 
   /* ============================ 渲染 · 状态栏 ============================ */
@@ -4053,8 +4541,7 @@
     return (pos < size / 2 ? 1 : -1) * depth * depth;
   }
 
-  function beginDrag(down, onMove, onEnd, { autoPan = false } = {}) {
-    const canvas = el.canvas;
+  function beginDrag(down, onMove, onEnd, { autoPan = false, canvas = el.canvas } = {}) {
     const id = down.pointerId;
     let point = null, raf = 0, lastTime = 0;
 
@@ -4116,7 +4603,7 @@
       if (canvas.hasPointerCapture && canvas.hasPointerCapture(id)) canvas.releasePointerCapture(id);
       // 最后一次移动与松开可能不在同一点，落点以松开时的真实坐标为准。
       if (!cancelled && point && autoPan) onMove(ev, canvas.getBoundingClientRect());
-      onEnd(cancelled, !!point);
+      onEnd(cancelled, !!point, ev);
     }
     function cancel() { finish(null); }
     function visibility() { if (document.hidden) cancel(); }
@@ -4525,10 +5012,6 @@
 
   function clearSequenceAnswer(n, id) {
     if (n.sequence) n.sequence.answers = n.sequence.answers.map(answer => answer === id ? '' : answer);
-  }
-
-  function clearSequenceVariable(id) {
-    for (const n of S.doc.nodes) if (n.sequence?.varId === id) n.sequence.varId = '';
   }
 
   function changeType(n, type) {
@@ -5075,8 +5558,14 @@
     if (!t || !t.dataset) return;
     const d = t.dataset;
 
+    if (t.id === 'vm-search') { filterVariables(t.value); return; }
     if(d.var){
       const v=(S.doc.variables||[]).find(x=>x.id===d.vid); if(!v)return;
+      if (d.var === 'note') {
+        if (t.value.trim()) v.note = t.value; else delete v.note;
+        commitSoon(); return;
+      }
+      if(d.var==='type') return;
       if(d.var==='name') v.name=t.value;
       if(d.var==='initial') v.initial=v.type==='boolean'?t.value==='true':Math.trunc(Number(t.value)||0);
       if (d.var === 'name') {
@@ -5084,9 +5573,16 @@
         if (opt) opt.textContent = v.name || '未命名';
       }
       if(d.var==='name') {
-        el.inspector.querySelectorAll('.effect-editor [data-effect-var]').forEach(sel=>{const old=sel.value;sel.innerHTML=(S.doc.variables||[]).map(x=>'<option value="'+esc(x.id)+'">'+esc(x.name)+' · '+(x.type==='boolean'?'布尔':'整数')+'</option>').join('');sel.value=old;});
-        el.inspector.querySelectorAll('[data-expr="varId"] option').forEach(opt=>{const variable=(S.doc.variables||[]).find(x=>x.id===opt.value);if(variable)opt.textContent=variable.name;});
+        el.inspector.querySelectorAll('[data-effect-var] option,[data-expr="varId"] option').forEach(opt=>{
+          if(opt.value===v.id) opt.textContent=(v.name||'未命名')+(opt.closest('[data-effect-var]') ? ' · '+variableType(v) : '');
+        });
+        const selected = singleNode();
+        $$('.effect-list', el.inspector).forEach((list,i)=>{
+          const effects = (selected.type === 'ending' ? selected : selected.options[i]).effects || [];
+          $$('.effect-chip', list).forEach((chip,j)=>{ if (effects[j]?.varId===v.id) chip.firstChild.textContent=effectText(effects[j])+' '; });
+        });
       }
+      if (v.id === vm.tracking) renderReferencePanel();
       renderNodes();scheduleEdges();commitSoon(); return;
     }
 
@@ -5109,6 +5605,7 @@
       scheduleEdges();
       updateStatus();
       if (d.prop === 'title' || d.prop === 'speaker') renderInspectorTitle();
+      if (vm.tracking) renderReferencePanel();
       commitSoon();
       return;
     }
@@ -5117,6 +5614,7 @@
       const n = singleNode();
       if (!n || !n.options || !n.options[+d.opt]) return;
       n.options[+d.opt].text = t.value;
+      if (vm.tracking) renderReferencePanel();
       renderNodes();
       scheduleEdges();
       updateStatus();
@@ -5131,6 +5629,7 @@
       if(key==='varId'){expr.varId=t.value;const nv=S.doc.variables.find(x=>x.id===t.value);expr.op='==';expr.value=nv.type==='boolean'?true:0;renderInspector();}
       else if(key==='op')expr.op=t.value;
       else expr.value=v&&v.type==='boolean'?t.value==='true':Math.trunc(Number(t.value)||0);
+      if (vm.tracking && key !== 'varId') renderReferencePanel();
       renderNodes();scheduleEdges();commitSoon();return;
     }
 
@@ -5192,10 +5691,9 @@
       changeType(n, t.value);
     } else if(t.dataset.var==='type'){
       const v=(S.doc.variables||[]).find(x=>x.id===t.dataset.vid);if(!v)return;
-      clearSequenceVariable(v.id);
-      v.type=t.value;v.initial=t.value==='boolean'?Boolean(v.initial):Math.trunc(Number(v.initial)||0);
-      S.doc.nodes.forEach(n=>{if(n.type==='condition')n.conditions=filterConditionList(conditionExpressions(n),c=>c.varId!==v.id);if(n.type==='ending')n.effects=(n.effects||[]).filter(f=>f.varId!==v.id);(n.options||[]).forEach(o=>{o.effects=(o.effects||[]).filter(f=>f.varId!==v.id);o.conditions=normalizeOptionConditions((o.conditions||[]).filter(c=>c.varId!==v.id),S.doc.variables);});});
-      render();commitNow();
+      const next=t.value;
+      t.value=v.type;
+      if(next!==v.type) confirmVariableChange(v,next);
     } else if(t.dataset.effectOp!=null || t.dataset.effectVar!=null){
       const row=t.closest('.effect-editor'),varSelect=row.querySelector('[data-effect-var]'),v=S.doc.variables.find(x=>x.id===varSelect.value),op=row.querySelector('[data-effect-op]'),bool=v&&v.type==='boolean';
       if(t.dataset.effectVar!=null)op.innerHTML=bool?'<option value="set">设为</option><option value="toggle">反转</option>':'<option value="add">增加</option><option value="set">设为</option>';
@@ -5217,32 +5715,20 @@
     if (!btn) return;
     const act = btn.getAttribute('data-act');
     const n = singleNode();
+    if (btn.closest('.vars-section')) { handleVariableAction(btn, act); return; }
 
     if (act === 'new-seq-var' && isSequence(n)) {
+      commitNow();
       const base = (n.title.trim() || '连选') + '得分';
       let name = base, i = 1;
       while (S.doc.variables.some(v => v.name === name)) name = base + (++i);
       const id = uid('v');
-      S.doc.variables.push({id, name, type:'integer', initial:0});
+      const groupId = S.doc.variables.find(v => v.id === n.sequence.varId)?.groupId || S.doc.variableGroups?.[0]?.id;
+      const added = {id, name, type:'integer', initial:0, ...(groupId ? {groupId} : {})};
+      S.doc.variables.push(added);
       n.sequence.varId = id;
-      render(); commitNow();
-      const input = el.inspector.querySelector(`[data-var="name"][data-vid="${id}"]`);
-      input.focus(); input.select();
+      renderNodes(); renderEdges(); revealVariable(added, true); commitNow();
       return;
-    }
-    if(act==='addvar'){S.doc.variables=S.doc.variables||[];let i=1;while(S.doc.variables.some(v=>v.name==='新变量'+i))i++;S.doc.variables.push({id:uid('v'),name:'新变量'+i,type:'integer',initial:0});render();commitNow();return;}
-    if(act==='delvar'){
-      const id=btn.dataset.vid;S.doc.variables=(S.doc.variables||[]).filter(v=>v.id!==id);
-      clearSequenceVariable(id);
-      S.doc.nodes.forEach(n=>{
-        if(n.type==='condition') n.conditions=filterConditionList(conditionExpressions(n),f=>f.varId!==id);
-        if(n.type==='ending') n.effects=(n.effects||[]).filter(f=>f.varId!==id);
-        (n.options||[]).forEach(o=>{
-          o.conditions=normalizeOptionConditions((o.conditions||[]).filter(f=>f && f.varId!==id), S.doc.variables);
-          o.effects=(o.effects||[]).filter(f=>f && f.varId!==id);
-        });
-      });
-      render();commitNow();return;
     }
     if(act==='add-condition'){
       const n=singleNode();if(!n||n.type!=='condition'||!S.doc.variables.length)return;
@@ -5264,7 +5750,7 @@
     if(act==='add-effect'){
       const i=+btn.dataset.idx,o=n&&n.type==='ending'?n:n&&n.options&&n.options[i];if(!o)return;
       const row=btn.closest('.effect-editor'),varId=row.querySelector('[data-effect-var]').value,v=S.doc.variables.find(x=>x.id===varId),op=row.querySelector('[data-effect-op]').value;
-      if(!v){toast('请先添加全局变量');return;}
+      if(!v){toast('请先在变量管理器中新建分组和变量');return;}
       o.effects=o.effects||[];o.effects.push(v.type==='boolean'?(op==='toggle'?{varId,op:'toggle'}:{varId,op:'set',value:row.querySelector('[data-effect-bool-value]').value==='true'}):{varId,op:op==='set'?'set':'add',value:Math.trunc(Number(row.querySelector('[data-effect-value]').value)||0)});render();commitNow();return;
     }
     if(act==='del-effect'){
@@ -6422,7 +6908,6 @@
     }
 
     if (e.key === 'Escape') {
-      if (searchState.ref) { e.preventDefault(); closeNodeSearch(); return; }
       closeContextMenu();
       const backs = $$('.modal-backdrop');
       if (backs.length) {
@@ -6430,11 +6915,20 @@
         if(close) close.click(); else top.remove();
         return;
       }
+      if (e.target.id === 'vm-search' || e.target.matches?.('.vm-note')) {
+        if (e.isComposing) return;
+        e.preventDefault();
+        if (e.target.id === 'vm-search' && vm.query) { e.target.value = ''; filterVariables(''); }
+        else e.target.blur();
+        return;
+      }
+      if (searchState.ref) { e.preventDefault(); closeNodeSearch(); return; }
+      if (vm.tracking) { e.preventDefault(); trackVariable(''); return; }
       clearSelection();
       return;
     }
 
-    if ($('.dav-pane,.dav-delete')) return;
+    if ($('.dav-pane,.dav-delete,.vm-impact,.vm-form')) return;
     const mod = e.ctrlKey || e.metaKey;
     if (mod && e.key.toLowerCase() === 'f') {
       e.preventDefault();
@@ -6516,6 +7010,12 @@
   }
 
   function bindEvents() {
+    const legend = $('#vm-legend');
+    for (const type of ['pointerdown','dblclick','contextmenu']) legend.addEventListener(type, e => e.stopPropagation());
+    legend.onclick = e => {
+      if (e.target.closest('[data-clear-refs]')) trackVariable('');
+      else if (e.target.closest('[data-show-refs]')) showReferencePanel();
+    };
     $('#empty-new').onclick=newDocument;
     $('#trash-settings').onclick=retentionDialog;
     const theme=$('#theme-mode');
@@ -6593,6 +7093,14 @@
     document.addEventListener('keydown', onKeyDown);
     document.addEventListener('keyup', onKeyUp);
 
+    el.inspector.addEventListener('pointerdown', dragVariable);
+    el.inspector.addEventListener('keydown', moveVariableByKey);
+    el.inspector.addEventListener('focusout', e => {
+      const t = e.target;
+      if (!t.matches('.vm-note') || t.value.trim()) return;
+      const add = t.closest('.var-body')?.querySelector('[data-act="add-note"]');
+      if (add) { add.hidden = false; t.remove(); }
+    });
     el.inspector.addEventListener('input', onInspectorInput);
     el.inspector.addEventListener('change', onInspectorChange);
     el.inspector.addEventListener('click', onInspectorClick);

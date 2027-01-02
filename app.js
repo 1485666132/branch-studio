@@ -565,6 +565,8 @@
         from: from.id,
         fromPort: e0.fromPort,
         to: to.id,
+        ...(typeof e0.color==='string' && /^#[a-f\d]{6}$/i.test(e0.color) ? {color:e0.color} : {}),
+        ...(e0.highlight===true ? {highlight:true} : {}),
         label: typeof e0.label === 'string' ? e0.label : ''
       });
     });
@@ -2472,7 +2474,7 @@
       const x1 = Math.min(xA, xB), x2 = Math.max(xA, xB);
       if (reserve && !horizontalFree(y, x1, x2)) return null;
       const points = [a, {x:xA,y:a.y}, {x:xA,y}, {x:xB,y}, {x:xB,y:b.y}, b];
-      if (!orthoClear(points, e) || insideBoxes(points[2], points[3], boxes, bundled && mates.length ? BUNDLE_CLEAR : 2)) return null;
+      if (!orthoClear(points, e) || insideBoxes(points[2], points[3], boxes, limits.sideClear ?? (bundled && mates.length ? BUNDLE_CLEAR : 2))) return null;
       const cost = (xA-a.x) + (b.x-xB) + x2-x1 + (aHi-aLo) + (bHi-bLo);
       return { points, cost, y, x1, x2, rails: [{x:xA,y1:aLo,y2:aHi}, {x:xB,y1:bLo,y2:bHi}] };
     }
@@ -2571,6 +2573,25 @@
         if(Math.abs(r.a.y-y)+Math.abs(r.b.y-y)+Math.abs(r.a.x-r.b.x)+extra>=score)continue;
         const path=routeToLane(r,y,true,mates,true);
         if(path && path.cost+extra<score){best=path;score=path.cost+extra;}
+      }
+      // 合并自连若要大幅绕远，允许侧边走相邻卡片的缝中央。两端折点仍留一格。
+      if (r.e.from === r.e.to) {
+        const card=byId.get(r.e.from);
+        for (const side of [-1,1]) {
+          const edge=side<0 ? card.y : card.y+card.h;
+          let gap=2*BUNDLE_CLEAR;
+          for (const box of boxes) {
+            if (box===card || !overlap(left,right,box.x,box.x+box.w)) continue;
+            const space=side<0 ? edge-box.y-box.h : box.y-edge;
+            if (space>=0) gap=Math.min(gap,space);
+          }
+          if (gap<BUNDLE_CLEAR || gap>=2*BUNDLE_CLEAR) continue;
+          const y=edge+side*gap/2;
+          const path=routeToLane(r,y,true,mates,true,{sideClear:gap/2});
+          if (!path) continue;
+          const cost=path.cost+Math.max(...exits.map(v=>Math.abs(v-y)))-Math.abs(r.a.y-y);
+          if (cost+2*BUNDLE_CLEAR<score) {best=path;score=cost;}
+        }
       }
       return best;
     }
@@ -2755,22 +2776,55 @@
     return S.doc.elbow ? poly(ps) : cubic(ps);
   }
 
+  // 分开追踪祖先、后代，不能从祖先拐入兄弟支线。回到起点时不跨周目展开。
+  function focusedEdges() {
+    if (!S.sel.size) return null;
+    const active=new Set(), starts=new Set(S.doc.nodes.filter(n=>n.type==='start').map(n=>n.id));
+    for (const [src,dst] of [['from','to'],['to','from']]) {
+      const adj=new Map();
+      for (const e of S.doc.edges) {
+        if (!adj.has(e[src])) adj.set(e[src],[]);
+        adj.get(e[src]).push(e);
+      }
+      const seen=new Set(S.sel);
+      for (const id of seen) for (const e of adj.get(id)||[]) {
+        if (starts.has(e.to)) {
+          if (src==='from' || S.sel.has(e.to)) active.add(e.id);
+          continue;
+        }
+        active.add(e.id);
+        seen.add(e[dst]);
+      }
+    }
+    return active;
+  }
+
   function renderEdges() {
     if (!el.edgeLayer) return;
     const parts = [];
     const routeList = edgeRoutes();
     mapRoutes=routeList;
-    for (const { e, d, mid: m, back, label } of routeList) {
+    const focus=focusedEdges(), markers=new Map();
+    const priority=({e})=>S.selEdgeId===e.id?4:focus&&!focus.has(e.id)?0:e.highlight?3:e.color?2:1;
+    for (const { e, d, mid: m, back, label } of routeList.slice().sort((a,b)=>priority(a)-priority(b))) {
       const routedD = d;
       const isSel = S.selEdgeId === e.id;
-      const marker = isSel ? 'arrow-sel' : back ? 'arrow-back' : 'arrow';
-      parts.push('<path class="edge' + (back ? ' return-edge' : '') + (isSel ? ' sel' : '') + '" d="' + routedD + '" marker-end="url(#' + marker + ')"></path>');
+      const related=focus?.has(e.id);
+      const state=related?' route-focus':'';
+      const ink=e.color || (e.highlight?'#f59e0b':related||isSel?'#528bff':'');
+      let marker=back?'arrow-back':'arrow';
+      if(ink){
+        marker='wire-'+ink.slice(1);
+        if (!markers.has(ink)) markers.set(ink,`<marker id="${marker}" viewBox="0 0 10 10" refX="9.5" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0 L10 5 L0 10 Z" fill="${ink}"/></marker>`);
+      }
+      const cls='edge'+(back?' return-edge':'')+(isSel?' sel':'')+(e.highlight?' highlighted':'')+state;
+      parts.push(`<path class="${cls}" style="${ink?'stroke:'+ink+';color:'+ink:''}" d="${routedD}" marker-end="url(#${marker})"></path>`);
       if (label) {
-        parts.push('<text class="edge-label' + (back ? ' return-label' : '') + '" x="' + m.x.toFixed(1) + '" y="' + (m.y - 7).toFixed(1) + '" text-anchor="middle">' + esc(label) + '</text>');
+        parts.push('<text class="edge-label' + state + (back ? ' return-label' : '') + '" x="' + m.x.toFixed(1) + '" y="' + (m.y - 7).toFixed(1) + '" text-anchor="middle">' + esc(label) + '</text>');
       }
       parts.push('<path class="edge-hit" data-edge="' + esc(e.id) + '" d="' + routedD + '"></path>');
     }
-    el.edgeLayer.innerHTML = parts.join('');
+    el.edgeLayer.innerHTML = (markers.size?'<defs>'+[...markers.values()].join('')+'</defs>':'')+parts.join('');
     scheduleMap();
   }
 
@@ -3530,6 +3584,8 @@
     h += '<div class="edge-box"><span>' + esc(titleOf(a)) + '</span><span class="arrow">→</span><span>' + esc(titleOf(b)) + '</span></div>';
     if (p && p.label) h += '<div style="font-size:11px;color:#57626f;margin:-4px 0 10px">出口：' + esc(p.label) + '</div>';
     h += field('连线标签', '<input type="text" data-eprop="label" value="' + esc(e.label || '') + '" placeholder="' + (isSequence(a) ? sequenceExit(a) : '可留空，例如：好感度 +3') + '">');
+    h += field('连线颜色',`<div class="row-btns"><input type="color" aria-label="连线颜色" data-eprop="color" value="${e.color || (e.highlight?'#f59e0b':'#54657e')}"><button class="btn" data-act="reset-edge-color">恢复默认色</button></div>`);
+    h += `<label class="fixed-toggle"><input type="checkbox" data-eprop="highlight" ${e.highlight?'checked':''}>高亮这条连线</label><div class="tip fixed-tip">颜色和高亮会随项目保存，并用于图片导出。</div>`;
     h += '<div class="row-btns"><button class="btn" data-act="del-edge" style="background:rgba(255,95,122,.12);color:#ff8fa3">删除这条连线</button></div>';
     h += '</div>';
     return h;
@@ -3541,6 +3597,7 @@
     const allFixed = fixedCount === ns.length;
     const movable = ns.length - fixedCount;
     let h = '<div class="insp-head"><span class="pill">' + S.sel.size + ' 个节点</span></div>';
+    h += '<div class="insp-section"><button class="btn primary" data-act="export-selection">导出选中节点图片</button><div class="tip">仅包含选中的节点和它们之间的连线。</div></div>';
     h += '<div class="insp-section"><h3>位置保护</h3>';
     h += '<label class="fixed-toggle"><input type="checkbox" data-act="toggle-fixed"' + (allFixed ? ' checked' : '') + '> <span>固定选中节点</span></label>';
     h += '<div class="tip fixed-tip">已固定 ' + fixedCount + ' / ' + ns.length + ' 个。自动整理、对齐和均分只移动未固定节点，仍可手动拖动。</div>';
@@ -4515,13 +4572,12 @@
     return {write,start,exit,tracked,skipLocal,deleteDialog};
   })();
 
-  const APP_VERSION = '1.2.66';
+  const APP_VERSION = '1.2.67';
   const VERSION_NOTES = [
-    '- 普通选项的出口可以拖回本节点，选中后再次作答。其他选项仍可连接后续剧情。',
-    '- 含自连的选择题在预览中隐藏选项去向，选回本题时提示重新选择。每次选择仍会执行变量操作。',
-    '- 所有选项都连回本节点时，剧情检查会提示缺少通往后续剧情的出口。',
-    '- 调整合并回线的走向，尽量与节点保持一格间距。同一周目的结局回到起点时，从第一条回线起就预留一格。',
-    '- 每个项目单独保存「树形」或「居中」整理方式。切换项目或重启后会恢复该项目上次的选择。'
+    '- 点击连线可自定义颜色或开启高亮。样式随项目保存，导出图片时保留颜色和加粗效果。',
+    '- 选中节点时突出显示上下游路线，其他连线和标签保持原样。点击画布空白处即可取消聚焦。',
+    '- 框选后右键选择「导出选中节点图片」，可将选中节点和内部连线导出为 PNG 或 SVG。',
+    '- 优化多条选项自连的走向。相邻节点间有足够空间时，回线可从间隙中间穿过，减少绕行。'
   ].join('\n');
   const RELEASE_REPO = 'XDL1109/branch-studio';
   const RELEASE_URL = 'https://github.com/' + RELEASE_REPO + '/releases/';
@@ -5128,6 +5184,8 @@
       from: fromId,
       fromPort: fromPort,
       to: toId,
+      ...(old?.color ? {color:old.color} : {}),
+      ...(old?.highlight ? {highlight:true} : {}),
       label: ''
     });
     S.selEdgeId = null;
@@ -5985,6 +6043,13 @@
     if (d.eprop) {
       const ed = edgeById(S.selEdgeId);
       if (!ed) return;
+      if (d.eprop==='highlight') {
+        if (commitTimer) commitNow();
+        if (t.checked) ed.highlight=true; else delete ed.highlight;
+        if (!ed.color) $('[data-eprop="color"]',el.inspector).value=t.checked?'#f59e0b':'#54657e';
+        renderEdges(); commitNow(); return;
+      }
+      if (d.eprop==='color' && !/^#[a-f\d]{6}$/i.test(t.value)) return;
       ed[d.eprop] = t.value;
       renderEdges();
       commitSoon();
@@ -6003,6 +6068,7 @@
   function onInspectorChange(e) {
     const t = e.target;
     if (!t || !t.dataset) return;
+    if (t.dataset.eprop==='color') { commitNow(); return; }
     if (t.dataset.conditionJoin) {
       const n=singleNode(), index=Number(t.dataset.conditionJoin);
       if(!n||n.type!=='condition'||!conditionExpressions(n)[index]||index<1)return;
@@ -6102,6 +6168,12 @@
     if (act === 'center') { if (n) centerOn(n.id); return; }
     if (act === 'delopt') { if (n) deleteOption(n, +btn.getAttribute('data-idx')); return; }
     if (act === 'addopt') { if (n) addOption(n); return; }
+    if (act === 'reset-edge-color') {
+      const edge=edgeById(S.selEdgeId); if (!edge?.color) return;
+      if (commitTimer) commitNow();
+      delete edge.color; renderEdges(); renderInspector(); commitNow(); return;
+    }
+    if (act === 'export-selection') return exportSelection();
     if (act === 'del-edge') { deleteSelected(); return; }
     if (act === 'align-left') { alignLeft(); return; }
     if (act === 'align-top') { alignTop(); return; }
@@ -6127,6 +6199,7 @@
     menu.className = 'ctx-menu';
     let html = '';
     if (S.sel.size) {
+      html += `<button data-cmd="export-selection">导出选中节点图片 · ${S.sel.size} 个</button>`;
       html += `<button data-cmd="chapter">创建章节 · ${S.sel.size} 个节点</button>`;
       if (S.doc.chapters?.length) html += '<button data-cmd="assign">移动到章节…</button>';
       html += '<div class="sep"></div>';
@@ -6150,6 +6223,7 @@
       const cmd = b.getAttribute('data-cmd');
       closeContextMenu();
       if (cmd === 'chapter') return editChapter();
+      if (cmd === 'export-selection') return exportSelection();
       if (cmd === 'assign') return assignChapter();
       if (type) {
         addNodeAt(type, world.x - NODE_W / 2, world.y - 20);
@@ -6676,16 +6750,17 @@
     text(sub, left, scene.y + 68, 11.5, '#98a6ba');
     rule(left, scene.y + HEAD - 12, contentW + 12);
 
-    routes.forEach(function ({ b, d, mid: m, back, label, points }) {
+    routes.forEach(function ({ e, b, d, mid: m, back, label, points }) {
       measure.font = '400 10px ' + family;
       const tw = label ? measure.measureText(label).width + 10 : 0;
       const xs = points.map(p => p.x).concat(m.x - tw / 2, m.x + tw / 2);
       const ys = points.map(p => p.y).concat(m.y - 15, m.y);
       const x = Math.min(...xs), y = Math.min(...ys);
       layer(x - 12, y - 6, Math.max(...xs) - x + 24, Math.max(...ys) - y + 12);
-      const ink = back ? '#bb9aeb' : '#8091ab';
-      path(d, ink, back ? 1.8 : 1.3, back ? [8, 5] : null);
+      const ink = e.color || (e.highlight ? '#f59e0b' : back ? '#bb9aeb' : '#8091ab');
+      path(d, ink, e.highlight ? 3.5 : back ? 1.8 : 1.3, back ? [8, 5] : null);
       path(S.doc.vertical ? `M ${b.x} ${b.y-1.5} l -4.2 -9 h 8.4 Z` : `M ${b.x - 1.5} ${b.y} l -9 -4.2 v 8.4 Z`, null, 1, null, ink);
+      if(e.color) for(const item of items) item.customInk=true;
       if (label) {
         rect(m.x - tw / 2, m.y - 15, tw, 15, 5, '#0f151d', '#27303c');
         text(label, m.x, m.y - 7.5, 10, back ? '#d3b5ff' : '#adbed4', 400, true);
@@ -7052,20 +7127,24 @@
     const inks={'#eef3fa':'#14253c','#edbdd0':'#892342','#d3b5ff':'#663599','#8eacff':'#294e99','#78e6d4':'#075c43'};
     const typeInk={start:'#006447',scene:'#184f97',choice:'#804b00',condition:'#663599',ending:'#992349',note:'#475569'};
     for(const [name,ink] of Object.entries(typeInk)) inks[TYPES[name].color]=ink;
-    return {...scene,white:true,layers:scene.layers.map(layer=>({...layer,items:layer.items.map(item=>({
+    return {...scene,white:true,layers:scene.layers.map(layer=>({...layer,items:layer.items.map(item=>item.customInk?item:({
       ...item,fill:item.kind==='text'?(inks[item.fill]||'#30445e'):(colors[item.fill]||item.fill),
       stroke:colors[item.stroke]||item.stroke
     }))}))};
   }
 
+  function exportSelection() {
+    if (S.sel.size) openImageExport({selection:true,name:'选中节点',nodeIds:[...S.sel]});
+  }
   function openImageExport(chapter) {
     if ($('#image-export')) return;
     let scene;
     try { scene = exportScene(chapter); }
     catch (err) { toast('读取剧情图失败：' + err.message); return; }
     if (!scene) { toast('画布是空的，先加几个节点再导出'); return; }
+    const scope=chapter?.selection?'导出选中节点':chapter?'导出章节':'导出整张剧情图';
     const ref = openModal({
-      title: (chapter?'导出章节 · '+chapter.name:'导出整张剧情图')+' · ' + scene.count + ' 个节点',
+      title: scope+(chapter&&!chapter.selection?' · '+chapter.name:'')+' · ' + scene.count + ' 个节点',
       body: '<div id="image-export">' +
         '<label class="palette-row">导出背景（SVG / PNG）<select id="image-paper"><option value="dark">深色网格</option><option value="white">纯白</option></select></label>' +
         '<section class="image-choice vector"><div><h4>SVG 矢量图 <span>推荐长图</span></h4>' +
@@ -7082,7 +7161,7 @@
     });
     const box = ref.modal;
     box.setAttribute('role', 'dialog');
-    box.setAttribute('aria-label', chapter?'导出章节':'导出整张剧情图');
+    box.setAttribute('aria-label', scope);
     const svg = $('#save-svg', box), png = $('#save-png', box);
     const paper=$('#image-paper',box);
     paper.value=imagePaper;

@@ -19,8 +19,8 @@ using Microsoft.Win32;
 [assembly: AssemblyCompany("XDL")]
 [assembly: AssemblyCopyright("Copyright © XDL 2026")]
 [assembly: AssemblyDescription("剧情分支编辑器安装程序")]
-[assembly: AssemblyVersion("1.2.66.0")]
-[assembly: AssemblyFileVersion("1.2.66.0")]
+[assembly: AssemblyVersion("1.2.67.0")]
+[assembly: AssemblyFileVersion("1.2.67.0")]
 
 namespace BranchStudio.Setup
 {
@@ -29,7 +29,7 @@ namespace BranchStudio.Setup
         internal const string AppName = "Branch Studio";
         internal const string AppCn = "剧情分支编辑器";
         internal const string AppTitle = AppCn + " · " + AppName;
-        internal const string Version = "1.2.66";
+        internal const string Version = "1.2.67";
         internal const string RegKey = @"Software\Branch Studio";
         internal const string UninstKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\BranchStudio";
 

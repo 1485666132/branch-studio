@@ -197,7 +197,11 @@ input, textarea, select { user-select: text; font-family: inherit; }
 .edge { fill: none; stroke: #54657e; stroke-width: 1.9; stroke-linecap: round; transition: stroke .12s; }
 .edges .edge, .edges .edge-hit, .edges .temp-edge { vector-effect: non-scaling-stroke; }
 .edge.return-edge { stroke: var(--tone-bb9aeb,#bb9aeb); stroke-dasharray: 8 5; }
-.edge.sel { stroke: var(--accent); stroke-width: 2.4; }
+.edge.route-focus { stroke-width: 2.8; }
+.edge.highlighted { stroke-width: 3.5; filter: drop-shadow(0 0 3px currentColor); }
+.edge.sel { stroke-width: 3.8; filter: drop-shadow(0 0 3px var(--accent)); }
+.edge-label.route-focus { font-weight: 700; }
+input[data-eprop="color"] { width: 56px; height: 30px; padding: 2px; cursor: pointer; border-radius: 6px; border: 1px solid var(--line-soft); }
 .edge-label {
   fill: var(--tone-93a2b5,#93a2b5); font-size: 10.5px; font-family: var(--font);
   paint-order: stroke; stroke: var(--tone-0a0e13,#0a0e13); stroke-width: 3px; stroke-linejoin: round;
